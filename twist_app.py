@@ -10,6 +10,7 @@ Run:  uv run twist_app.py [measurement folder]
 Physics and conventions: twist_model.py and the analysis note
 "Anchoring strength from twisted-cell spectra" in the notes vault.
 """
+import json
 import os
 import sys
 
@@ -139,12 +140,19 @@ class MainWindow(QtWidgets.QMainWindow):
         for k, v in (("mean", "Mean of start and end"), ("start", "Start only"), ("end", "End only")):
             self.dark_choice.addItem(v, k)
         self.dark_choice.setToolTip("Dark spectra used for a measurement folder")
+        self.slm_fix = QtWidgets.QCheckBox("Correct θ → θ ∓ 90° (old SLM convention)")
+        self.slm_fix.setToolTip("Patterned folders measured before 25. 11. 2026: twist_acquire "
+                                "added +90° on top of the SLM program's own +90°, so the actual "
+                                "easy axes are θ ∓ 90° (+80 → −10, −80 → +10).")
+        self.slm_fix.setEnabled(False)
+        self.slm_fix.toggled.connect(self.slm_fix_toggled)
         self.cell.currentIndexChanged.connect(self.cell_changed)
 
         form = QtWidgets.QFormLayout()
         form.addRow("Cell", self.cell)
         form.addRow("  assembly angle ±", self.assembly_err)
         form.addRow("Dark (folder)", self.dark_choice)
+        form.addRow("Old pattern", self.slm_fix)
         form.addRow("LC / Δn(λ)", self.lc)
         form.addRow("K22", self.k22)
         dr = QtWidgets.QHBoxLayout(); dr.addWidget(self.dmin); dr.addWidget(self.dmax)
@@ -254,7 +262,28 @@ class MainWindow(QtWidgets.QMainWindow):
         if not d:
             return
         try:
-            spectra, warn, meta = tm.load_measurement(d, dark_choice=self.dark_choice.currentData())
+            with open(os.path.join(d, "measurement.json")) as f:
+                old = tm.old_slm_convention(json.load(f))
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Measurement folder", str(e)); return
+        if old and d != self.folder:
+            ans = QtWidgets.QMessageBox.question(
+                self, "Old pattern convention",
+                "This patterned folder was measured before the pol_angle fix (25. 11. 2026): "
+                "the SLM program adds +90° itself, so the actual easy axes are θ ∓ 90° "
+                "(+80 → −10, −80 → +10). This applies only to patterns written with the SLM "
+                "from twist_acquire, not to LED-exposed cells (answer No for those).\n\n"
+                "Use the corrected θ?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.Yes)
+            self.slm_fix.blockSignals(True)
+            self.slm_fix.setChecked(ans == QtWidgets.QMessageBox.Yes)
+            self.slm_fix.blockSignals(False)
+        self.slm_fix.setEnabled(old)
+        if not old:
+            self.slm_fix.blockSignals(True); self.slm_fix.setChecked(False); self.slm_fix.blockSignals(False)
+        try:
+            spectra, warn, meta = tm.load_measurement(d, dark_choice=self.dark_choice.currentData(),
+                                                      slm_correction=self.slm_fix.isChecked())
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Measurement folder", str(e)); return
         self.qs.setValue("dir", os.path.dirname(d))
@@ -277,8 +306,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if warn:
             self.report.setPlainText("\n".join("! " + w for w in warn))
 
+    def slm_fix_toggled(self, *_):
+        if self.folder:
+            self.open_folder(self.folder)
+
     def close_folder(self):
         self.folder = None
+        self.slm_fix.blockSignals(True); self.slm_fix.setChecked(False); self.slm_fix.blockSignals(False)
+        self.slm_fix.setEnabled(False)
         self.folder_edit.clear()
         self.table.setRowCount(0)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked
@@ -342,7 +377,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 raise ValueError("Check the d and λ ranges.")
             if self.folder:
                 self.spectra, self.warn, _ = tm.load_measurement(
-                    self.folder, dark_choice=self.dark_choice.currentData())
+                    self.folder, dark_choice=self.dark_choice.currentData(),
+                    slm_correction=self.slm_fix.isChecked())
             else:
                 rows = self.rows()
                 if not rows:

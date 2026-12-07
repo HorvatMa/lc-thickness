@@ -43,7 +43,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
-APP_VERSION = 1
+APP_VERSION = 2
 META = "measurement.json"
 FIRST_ACTIVE, N_DARK_PIXELS = 32, 32      # frame layout, as in aseq.py
 
@@ -238,9 +238,9 @@ def fname(step):
 
 # ------------------------------------------------------------------ pattern
 # Same format as dynamic_cell/patterns/patterns.ipynb: 1200 x 1920 array of
-# angles in degrees (1.0 x 1.5 mm), saved with np.save. The values are the
-# exposure POLARIZATION angle (BY easy axis is perpendicular to it), wrapped
-# into [90°, 270°) like the notebook, 0° along
+# angles in degrees (1.0 x 1.5 mm), saved with np.save. The values are the BY
+# EASY AXIS (the SLM program adds the +90° to the exposure polarization
+# itself), wrapped into [90°, 270°) like the notebook, 0° along
 # the long (1920 px) axis, counter-clockwise as seen on the camera; row 0 is
 # the bottom (imshow origin="lower", as in the notebook).
 PATTERN_RES = (1200, 1920)
@@ -280,13 +280,19 @@ def label_text(theta):
     return f"{sign}{abs(theta):g}°"
 
 
-def pol_angle(easy_axis_deg):
-    """Exposure polarization angle that writes the given BY easy axis.
+SLM_VALUE = "easy_axis"   # convention of the pattern values, stored in .json / measurement.json
 
-    Wrapped into [90°, 270°), as in patterns.ipynb (values below 90° or above
-    270° get +180°); the polarization is only defined mod 180°.
+
+def pol_angle(easy_axis_deg):
+    """SLM pattern value that writes the given BY easy axis.
+
+    The SLM writing program adds the +90° between the value and the exposure
+    polarization itself, so the value is the easy axis (as in patterns.ipynb).
+    Until 25. 11. 2026 this function also added +90°, so the easy axes of
+    patterns made with it are 90° off (``slm_value`` missing in the .json).
+    Wrapped into [90°, 270°) (values below 90° get +180°); only defined mod 180°.
     """
-    v = (easy_axis_deg + 90.0) % 180.0
+    v = easy_axis_deg % 180.0
     return v + 180.0 if v < 90.0 else v
 
 
@@ -324,12 +330,12 @@ def draw_pattern(ax, pol, thetas, label_easy_deg):
     edges = np.linspace(0, PATTERN_SIZE_MM[1], len(thetas) + 1)
     for k, th in enumerate(thetas):
         ax.text((edges[k] + edges[k + 1]) / 2, 0.93 * PATTERN_SIZE_MM[0],
-                f"θ = {label_text(th)}\neasy axis {th % 180:g}° · pol {pol_angle(th):g}°",
+                f"θ = {label_text(th)}\neasy axis {th % 180:g}° · SLM {pol_angle(th):g}°",
                 ha="center", va="top", fontsize=8, color="w")
     ax.set_aspect("equal")
     ax.set_xlabel("x (mm), rubbing along x"); ax.set_ylabel("y (mm)")
     ax.set_title(f"Pattern preview ({PATTERN_RES[1]}×{PATTERN_RES[0]} px); labels: easy axis "
-                 f"{label_easy_deg:g}° · pol {pol_angle(label_easy_deg):g}°", fontsize=9)
+                 f"{label_easy_deg:g}° · SLM {pol_angle(label_easy_deg):g}°", fontsize=9)
     return im
 
 
@@ -341,17 +347,18 @@ def save_pattern(path, thetas, label_easy_deg=0.0):
     fig = Figure(figsize=(8, 5.5), tight_layout=True)
     ax = fig.add_subplot(111)
     im = draw_pattern(ax, pol, thetas, label_easy_deg)
-    fig.colorbar(im, ax=ax, label="exposure polarization (°)", shrink=0.7)
+    fig.colorbar(im, ax=ax, label="SLM value = easy axis (°)", shrink=0.7)
     FigureCanvas(fig).print_png(base + ".png")
     info = dict(app="twist_acquire", version=APP_VERSION,
                 created=dt.datetime.now().isoformat(timespec="seconds"),
                 file=os.path.basename(base + ".npy"), resolution=list(PATTERN_RES),
-                size_mm=list(PATTERN_SIZE_MM), values="exposure polarization angle (deg, in [90, 270)), "
-                "0 along the long axis, CCW on camera, row 0 = bottom",
+                size_mm=list(PATTERN_SIZE_MM), values="SLM value = BY easy axis (deg, in [90, 270)); the SLM program adds "
+                "+90° for the exposure polarization; 0 along the long axis, CCW on camera, "
+                "row 0 = bottom", slm_value=SLM_VALUE,
                 rubbing_deg=0.0, regions_deg=list(thetas),
-                region_pol_deg=[pol_angle(t) for t in thetas],
+                region_slm_deg=[pol_angle(t) for t in thetas],
                 label_easy_axis_deg=label_easy_deg,
-                label_pol_deg=pol_angle(label_easy_deg))
+                label_slm_deg=pol_angle(label_easy_deg))
     with open(base + ".json", "w") as f:
         json.dump(info, f, indent=1)
     return base + ".npy"
@@ -631,7 +638,7 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Pattern", str(e)); return
         self.qs.setValue("label_easy", self.label_easy.value())
-        pols = ", ".join(f"{label_text(t)} → pol {pol_angle(t):g}°" for t in thetas)
+        pols = ", ".join(f"{label_text(t)} → SLM {pol_angle(t):g}°" for t in thetas)
         self.status.showMessage(f"Saved {out} (+ .png, .json): {pols}")
 
     def config(self):
@@ -691,6 +698,7 @@ class MainWindow(QtWidgets.QMainWindow):
                          spectrometer=getattr(self.spec, "serial", "?"),
                          simulated=self.simulate,
                          P0_deg=0.0, A_crossed_lab_deg=90.0, A_parallel_lab_deg=0.0,
+                         slm_value=SLM_VALUE,
                          **cfg, spectra=[], darks=[])
         self.write_meta()
         self.begin()

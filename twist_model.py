@@ -239,7 +239,28 @@ def build_spectra(rows, mode, lam_col=0, int_col=1, ref_path=None,
     return out, warn
 
 
-def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean"):
+def old_slm_convention(meta):
+    """True for a measured patterned folder written before the pol_angle fix.
+
+    Until 25. 11. 2026 twist_acquire.pol_angle added +90° on top of the +90°
+    the SLM program adds itself, so the actual easy axes are θ ∓ 90°. Such
+    folders have no ``slm_value`` field. Uniform cells (no pattern) and
+    simulated folders are not affected.
+    """
+    return (meta.get("cell", "patterned") == "patterned" and not meta.get("simulated")
+            and "slm_value" not in meta)
+
+
+def slm_corrected_theta(theta):
+    """Actual easy axis of a region written with the old convention, in (−90°, 90°].
+
+    +80 → −10, −80 → +10 (θ − 90° mod 180°).
+    """
+    v = (theta % 180.0) - 90.0
+    return 90.0 if v == -90.0 else v
+
+
+def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean", slm_correction=False):
     """Spectra from a twist_acquire measurement folder (measurement.json).
 
     Each spectrum: S = (I − D(t))/t, with I offset-corrected counts, D(t) the
@@ -248,11 +269,18 @@ def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean"):
     same θ and ρ give T = S⊥/(S⊥ + S∥), returned at the crossed P, A.
     dark_choice: "mean" (start and end averaged), "start" or "end" (only that
     one; falls back to all darks, with a warning, if it is missing).
+    slm_correction: for folders with the old SLM convention (see
+    old_slm_convention), replace θ by the actual easy axis θ ∓ 90°.
     Returns (list of Spectrum, warnings, metadata dict).
     """
     with open(os.path.join(folder, "measurement.json")) as f:
         meta = json.load(f)
     warn = []
+    fix = slm_correction and old_slm_convention(meta)
+    if old_slm_convention(meta):
+        warn.append("Pattern written with the old twist_acquire convention (before 25. 11. 2026): "
+                    "actual easy axes are θ ∓ 90° (+80 → −10, −80 → +10). "
+                    + ("Corrected θ used." if fix else "θ NOT corrected (as written)."))
 
     def read(fn):
         lam, I = _load(os.path.join(folder, fn), 0, 1)
@@ -307,8 +335,8 @@ def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean"):
         T = np.full_like(Sx, np.nan)
         ok = np.isfinite(tot) & (tot > min_ref_fraction * np.nanmax(tot))
         T[ok] = Sx[ok] / tot[ok]
-        out.append(Spectrum(float(th), float(e["P"]), float(e["A"]), lam, T,
-                            e["file"]))
+        out.append(Spectrum(slm_corrected_theta(float(th)) if fix else float(th),
+                            float(e["P"]), float(e["A"]), lam, T, e["file"]))
     return out, warn, meta
 
 
