@@ -5,6 +5,9 @@ List the spectra with their region pattern angle θ (BY easy axis relative to
 the rubbing, as patterned: e.g. 0, +80, −80), polarizer P and analyzer A
 (lab angles, same rotation sense as θ). One region → W with δ fixed;
 two or three regions → δ (pattern rotation vs rubbing) is fitted as well.
+θ = ±90° (e.g. a BY plate at 90° to the rubbing) is allowed: for |θ| ≥ 85°
+both twist senses are fitted; if they fit equally well, the short way is
+taken and the other sense is listed in the report.
 
 Run:  uv run twist_app.py [measurement folder]
 Physics and conventions: twist_model.py and the analysis note

@@ -3,7 +3,7 @@
 Cell: light enters through the patterned (weak, BY) plate and leaves through
 the rubbed (strong) plate. Planar, zero pretilt, director angle linear in z:
 
-    ψ(z) = ψ_BY + Φ z/d,     Φ = ψ_rub − ψ_BY   (bulk twist, |Φ| < 90°)
+    ψ(z) = ψ_BY + Φ z/d,     Φ = ψ_rub − ψ_BY   (bulk twist, |Φ| ≤ 90°)
 
 Jones matrix of the twisted slab in the local director frame
 (X = sqrt(Φ² + Γ²/4), Γ = 2π Δn(λ) d / λ):
@@ -23,6 +23,11 @@ easy axis by Δ_k, where
 
     K22 (|S_k| − Δ_k)/d = (W/2) sin 2Δ_k ,      |Φ_k| = |S_k| − Δ_k .
 
+Normally the twist takes the short way, S_k wrapped into (−90°, 90°]. For a
+region with |θ_k| ≥ NEAR90 (e.g. a 90° cell) the twist sense is not set by
+the pattern: both senses are tried (S_k or S_k ∓ 180°, i.e. |S_k| up to
+90° + |δ|) and the one that fits better is kept.
+
 The joint fit determines d, ψ_rub, δ and W from all spectra of all regions.
 Only b = K22/W (extrapolation length) is set by the optics; W scales with the
 K22 that is assumed.
@@ -39,6 +44,12 @@ from scipy.optimize import least_squares, brentq
 import model as base_model  # load_table, spectrum_from_table (unchanged)
 
 DEG = np.pi / 180.0
+NEAR90 = 85.0   # deg: regions with |θ| ≥ this get both twist senses tried
+
+
+def free_sense(theta):
+    """True if the twist sense of a region θ (deg) is not set by the pattern."""
+    return abs(theta) >= NEAR90
 
 
 # ------------------------------------------------------------------ optics
@@ -432,12 +443,12 @@ def _scan_region(pp, idx, theta, s: FitSettings):
         psi_grid = s.psi_rub_guess + np.arange(-10.0, 10.1, 5.0)
     t = abs(theta)
     sgn = -1.0 if theta >= 0 else 1.0       # Φ ≈ −θ
-    uniform = s.cell == "uniform"
+    both = s.cell == "uniform" or free_sense(theta)
     phi_grid = sorted({sgn * t * f for f in (1.0, 0.9, 0.75, 0.5)}
                       | ({-4.0, 0.0, 4.0} if t < 10 else set()))
-    if uniform:   # twist sense not set by the pattern: try both
+    if both:   # twist sense not set by the pattern: try both
         phi_grid = sorted(set(phi_grid) | {-x for x in phi_grid})
-    phi_max = 179.0 if uniform else 89.9
+    phi_max = 179.0 if both else 89.9
     cands = []
     for psi in psi_grid:
         for phi in phi_grid:
@@ -492,7 +503,7 @@ def fit_region(pp, idx, theta, s: FitSettings, n_starts=6):
                                  [(psi - phi) * DEG] * len(idx),
                                  psi * DEG, s.free_ab)[0]
 
-    phi_max = 179.0 if s.cell == "uniform" else 89.9
+    phi_max = 179.0 if (s.cell == "uniform" or free_sense(theta)) else 89.9
     best = None
     for c in cands[:n_starts]:
         x0 = [c[1], c[2], c[3]]
@@ -527,10 +538,20 @@ class JointFit:
     ab: list
     at_bound: bool
     fit_delta: bool
+    senses: list = None   # per region: None (short way) or ±1 = sign of S used
+    alternatives: list = field(default_factory=list)  # other twist-sense fits (dicts)
 
 
-def _region_angles(theta, delta, W, K22, d, psi_rub):
+def _region_angles(theta, delta, W, K22, d, psi_rub, sense=None):
+    """Director angle at the BY plate, Φ and lag for region θ (deg).
+
+    sense: None → short way (S wrapped into (−90°, 90°]); ±1 → the BY easy
+    axis is taken on that side of the rubbing, S → S ± 180° if needed (used
+    for |θ| near 90°, where the twist sense is not set by the pattern).
+    """
     S = wrap_twist((theta + delta) * DEG)
+    if sense is not None and S != 0 and np.sign(S) != sense:
+        S = S + sense * np.pi
     D = lag(S, W, K22, d)
     phi_abs = abs(S) - D
     psi_by = psi_rub * DEG + np.sign(S) * phi_abs      # director at BY plate
@@ -554,12 +575,22 @@ def fit_joint(pp, s: FitSettings, region_fits):
         logW = p.pop(0)
         return ds, psi, delta, logW
 
+    free = [k for k, t in enumerate(thetas) if free_sense(t)]
+    sense_sets = []
+    for c in range(2 ** len(free)):
+        sv = [None] * nreg
+        for j, k in enumerate(free):
+            sv[k] = 1.0 if (c >> j) & 1 else -1.0
+        sense_sets.append(sv)
+    senses = sense_sets[0]
+
     def res(p, return_ab=False):
         ds, psi, delta, logW = unpack(p)
         out, abs_ = [], []
         for k, t in enumerate(thetas):
             d = ds[0] if s.share_d else ds[k]
-            psi_by, _, _ = _region_angles(t, delta, 10 ** logW, s.K22, d, psi)
+            psi_by, _, _ = _region_angles(t, delta, 10 ** logW, s.K22, d, psi,
+                                          senses[k])
             r, ab = _residuals_angles(pp, idx_of[t], [d] * len(idx_of[t]),
                                       [psi_by] * len(idx_of[t]), psi * DEG,
                                       s.free_ab)
@@ -583,17 +614,44 @@ def fit_joint(pp, s: FitSettings, region_fits):
 
     lo = [s.d_range[0]] * nd + [psi0 - 60] + ([-20.0] if fit_delta else []) + [-9.0]
     hi = [s.d_range[1]] * nd + [psi0 + 60] + ([20.0] if fit_delta else []) + [-1.0]
-    best = None
+    best_of = []                   # (least_squares result, senses) per sense set
     starts = [(p0, w0, dl0) for p0 in psi_starts
               for w0 in (-7.0, -6.0, -5.0, -4.0, -3.0)
               for dl0 in ((-2.0, 0.0, 2.0) if fit_delta else (None,))]
-    for p0, logW0, dl0 in starts:
-        if True:
+    for senses in sense_sets:      # both twist senses for |θ| near 90°
+        best = None
+        for p0, logW0, dl0 in starts:
             x0 = list(d0) + [p0] + ([dl0] if fit_delta else []) + [logW0]
             r = least_squares(res, x0, bounds=(lo, hi),
                               x_scale=[0.1] * nd + [1.0] + ([1.0] if fit_delta else []) + [0.3])
             if best is None or r.cost < best.cost:
                 best = r
+        best_of.append((best, senses))
+
+    def summary(r, senses):
+        ds, psi, delta, logW = unpack(r.x)
+        phis, lags = [], []
+        for k, t in enumerate(thetas):
+            d = ds[0] if s.share_d else ds[k]
+            _, phi, D = _region_angles(t, delta, 10 ** logW, s.K22, d, psi, senses[k])
+            phis.append(np.degrees(phi)); lags.append(np.degrees(D))
+        short = all(abs(p) + D <= 90.0 + 1e-9 for p, D in zip(phis, lags))
+        return dict(senses=list(senses), rms=float(np.sqrt(np.mean(r.fun ** 2))),
+                    W=10 ** logW, delta=delta, psi_rub=psi % 90, phi=phis, lag=lags,
+                    short_way=short, cost=r.cost)
+
+    # The twist sense of a region near 90° is often not set by the spectra:
+    # mirrored director fields (Φ → −Φ, ψ_rub shifted) give the same cost. Of
+    # the sense sets that fit equally well (cost within 0.1 %), prefer the one
+    # where every region twists the short way (ground state); keep the others
+    # as alternatives for the report.
+    sums = [summary(r, sv) for r, sv in best_of]
+    cmin = min(x["cost"] for x in sums)
+    tied = [i for i, x in enumerate(sums) if x["cost"] <= cmin * (1 + 1e-3) + 1e-15]
+    pick = next((i for i in tied if sums[i]["short_way"]),
+                min(tied, key=lambda i: sums[i]["cost"]))
+    best, senses = best_of[pick]
+    alternatives = [dict(x, tied=i in tied) for i, x in enumerate(sums) if i != pick]
     C = _cov(best)
     e = np.sqrt(np.abs(np.diag(C)))
     ds, psi, delta, logW = unpack(best.x)
@@ -605,7 +663,7 @@ def fit_joint(pp, s: FitSettings, region_fits):
     phis, lags = [], []
     for k, t in enumerate(thetas):
         d = ds[0] if s.share_d else ds[k]
-        _, phi, D = _region_angles(t, delta, W, s.K22, d, psi)
+        _, phi, D = _region_angles(t, delta, W, s.K22, d, psi, senses[k])
         phis.append(np.degrees(phi)); lags.append(np.degrees(D))
     _, ab = res(best.x, return_ab=True)
     at_bound = logW > hi[-1] - 0.05 or logW < lo[-1] + 0.05
@@ -614,7 +672,7 @@ def fit_joint(pp, s: FitSettings, region_fits):
     return JointFit(thetas, list(dl), list(dle), psi % 90, psi_e, delta,
                     delta_e, W, logW_e, s.K22 / W * 1e6, s.K22, phis, lags,
                     float(np.sqrt(np.mean(best.fun ** 2))), ab, at_bound,
-                    fit_delta)
+                    fit_delta, list(senses), alternatives)
 
 
 def model_curves(pp, s: FitSettings, jf: JointFit, lam_nm_list):
@@ -623,7 +681,8 @@ def model_curves(pp, s: FitSettings, jf: JointFit, lam_nm_list):
     k_ab = 0
     for t_i, t in enumerate(jf.thetas):
         d = jf.d[t_i]
-        psi_by, _, _ = _region_angles(t, jf.delta, jf.W, s.K22, d, jf.psi_rub)
+        sense = jf.senses[t_i] if jf.senses else None
+        psi_by, _, _ = _region_angles(t, jf.delta, jf.W, s.K22, d, jf.psi_rub, sense)
         for i, sp in enumerate(pp.spectra):
             if sp.theta != t:
                 continue
@@ -640,11 +699,13 @@ def pair_estimate(region_fits, K22):
     """Analytic cross-check from a ±θ pair of free region fits.
 
     |Φ±| = θ ± δ − Δ±  →  Δ ≈ θ − (|Φ+| + |Φ−|)/2,  δ ≈ (|Φ+| − |Φ−|)/2.
-    Returns list of dicts (one per ±θ pair found).
+    Returns list of dicts (one per ±θ pair found). Skipped for |θ| near 90°
+    (twist sense not set by the pattern; ±90° is the same easy axis).
     """
     out = []
     by = {round(f.theta, 6): f for f in region_fits}
-    for t in sorted({round(f.theta, 6) for f in region_fits if f.theta > 0}):
+    for t in sorted({round(f.theta, 6) for f in region_fits
+                     if f.theta > 0 and not free_sense(f.theta)}):
         if t in by and round(-t, 6) in by:
             fp, fm = by[t], by[round(-t, 6)]
             pa, ma = abs(fp.phi), abs(fm.phi)
@@ -741,9 +802,10 @@ def format_report(region_fits, jf: JointFit, pairs, s: FitSettings,
     for f in region_fits:
         L.append(f"θ = {f.theta:+.1f}°  ({f.n_spectra} spectra): d = {f.d:.3f} ± {f.d_err:.3f} µm, "
                  f"ψ_rub = {f.psi_rub:.2f} ± {f.psi_rub_err:.2f}°, "
-                 f"Φ = {f.phi:+.2f} ± {f.phi_err:.2f}°, rms = {f.rms:.4f}")
+                 f"Φ = {f.phi:+.2f} ± {f.phi_err:.2f}°, rms = {f.rms:.4f}"
+                 + ("  (|θ| near 90°: sign of Φ not determined)" if free_sense(f.theta) else ""))
     for f in region_fits:
-        if abs(f.theta) > 1 and np.sign(f.phi) == np.sign(f.theta):
+        if abs(f.theta) > 1 and not free_sense(f.theta) and np.sign(f.phi) == np.sign(f.theta):
             L.append(f"  ! θ = {f.theta:+.0f}°: twist sign opposite to the expected (Φ ≈ −θ). "
                      "Check that P/A angles and θ use the same rotation sense.")
     L.append("")
@@ -762,8 +824,27 @@ def format_report(region_fits, jf: JointFit, pairs, s: FitSettings,
     L.append(f"W       = {jf.W:.3g} J/m²  (+{(np.exp(rel) - 1) * 100:.0f} / −{(1 - np.exp(-rel)) * 100:.0f} %)"
              f"   with K22 = {jf.K22 * 1e12:.2f} pN")
     L.append(f"b=K22/W = {jf.b_um:.3g} µm  (independent of K22)")
-    for t, phi, D in zip(jf.thetas, jf.phi, jf.lag):
-        L.append(f"  region θ = {t:+.1f}°: Φ = {phi:+.2f}°, lag Δ = {D:.2f}°")
+    senses = jf.senses or [None] * len(jf.thetas)
+    for t, phi, D, sv in zip(jf.thetas, jf.phi, jf.lag, senses):
+        note = ""
+        if sv is not None:
+            way = "long way" if abs(phi) + D > 90.0 + 1e-6 else "short way"
+            note = f"  (twist sense from the fit: Φ {'<' if sv > 0 else '>'} 0, {way})"
+        L.append(f"  region θ = {t:+.1f}°: Φ = {phi:+.2f}°, lag Δ = {D:.2f}°{note}")
+    if any(sv is not None for sv in senses):
+        L.append(f"  |θ| ≥ {NEAR90:g}°: twist sense not set by the pattern; both senses fitted.")
+        tied = [a for a in jf.alternatives if a["tied"]]
+        if tied:
+            L.append("  ! Twist sense NOT determined by the spectra (other sense fits equally well);"
+                     " short way assumed. Other sense:")
+            for a in tied:
+                L.append("      " + ", ".join(
+                    f"θ = {t:+.1f}°: Φ = {p:+.2f}°, Δ = {D:.2f}°"
+                    for t, p, D, sv in zip(jf.thetas, a["phi"], a["lag"], a["senses"])
+                    if sv is not None)
+                    + f"  →  W = {a['W']:.3g} J/m², δ = {a['delta']:+.2f}°, rms = {a['rms']:.4f}")
+            L.append("    For one region with δ fixed, W differs between the senses only through "
+                     "|S| = 90° ± δ (same W at θ = 90°, δ = 0).")
     L.append(f"rms residual = {jf.rms:.4f}")
     if jf.at_bound:
         L.append("  ! W at the fit bound: the lag is not resolved (anchoring too strong for this d) "

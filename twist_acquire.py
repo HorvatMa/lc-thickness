@@ -296,7 +296,21 @@ def pol_angle(easy_axis_deg):
     return v + 180.0 if v < 90.0 else v
 
 
-def make_pattern(thetas, label_easy_deg=0.0, rub_deg=0.0, scale=14, bottom_px=80):
+def check_patterned_thetas(thetas):
+    """Patterned regions: |θ| ≤ 90°, no two regions with the same easy axis (mod 180°).
+
+    θ = ±90° is allowed (e.g. a BY plate at 90° to the rubbing); its twist
+    sense is not set by the pattern and twist_app fits both senses.
+    """
+    if any(abs(t) > 90 + 1e-6 for t in thetas):
+        raise ValueError("Patterned regions need |θ| ≤ 90°.")
+    for i, a in enumerate(thetas):
+        for b in thetas[i + 1:]:
+            if abs((a - b + 90) % 180 - 90) < 1e-6:
+                raise ValueError(f"θ = {a:+g}° and {b:+g}° are the same easy axis (mod 180°).")
+
+
+def make_pattern(thetas, label_easy_deg=0.0, rub_deg=0.0, scale=14, bottom_px=80, mirror=False):
     """Pattern for the twisted-cell anchoring measurement.
 
     The image is split along the long axis into len(thetas) equal parts (two
@@ -304,6 +318,11 @@ def make_pattern(thetas, label_easy_deg=0.0, rub_deg=0.0, scale=14, bottom_px=80
     rub + θ_k. Its label (e.g. "+80°") is written near the bottom centre of
     the region with easy axis ``label_easy_deg`` (default: along the rubbing,
     i.e. untwisted, so it shows up against the twisted region).
+
+    ``mirror``: flip the finished image left↔right (columns reversed) for a
+    projection that mirrors it about the vertical axis (seen in the 24. 11.
+    2026 cells). Only the image is flipped: region positions swap and the
+    labels are written mirror-reversed; the SLM values (angles) are unchanged.
     """
     ny, nx = PATTERN_RES
     pol = np.zeros(PATTERN_RES)
@@ -319,34 +338,34 @@ def make_pattern(thetas, label_easy_deg=0.0, rub_deg=0.0, scale=14, bottom_px=80
         c0 = (j0 + j1) // 2 - w // 2
         sub = pol[bottom_px:bottom_px + h, c0:c0 + w]
         sub[m] = pol_angle(label_easy_deg)
-    return pol
+    return pol[:, ::-1].copy() if mirror else pol
 
 
-def draw_pattern(ax, pol, thetas, label_easy_deg):
+def draw_pattern(ax, pol, thetas, label_easy_deg, mirror=False):
     """Draw a pattern (as from make_pattern) on ``ax``; returns the image."""
     ext = [0, PATTERN_SIZE_MM[1], 0, PATTERN_SIZE_MM[0]]
     im = ax.imshow(pol[::2, ::2], origin="lower", cmap="twilight_shifted", vmin=90,
                    vmax=270, extent=ext, interpolation="nearest")
     edges = np.linspace(0, PATTERN_SIZE_MM[1], len(thetas) + 1)
-    for k, th in enumerate(thetas):
+    for k, th in enumerate(thetas[::-1] if mirror else thetas):
         ax.text((edges[k] + edges[k + 1]) / 2, 0.93 * PATTERN_SIZE_MM[0],
                 f"θ = {label_text(th)}\neasy axis {th % 180:g}° · SLM {pol_angle(th):g}°",
                 ha="center", va="top", fontsize=8, color="w")
     ax.set_aspect("equal")
     ax.set_xlabel("x (mm), rubbing along x"); ax.set_ylabel("y (mm)")
-    ax.set_title(f"Pattern preview ({PATTERN_RES[1]}×{PATTERN_RES[0]} px); labels: easy axis "
-                 f"{label_easy_deg:g}° · SLM {pol_angle(label_easy_deg):g}°", fontsize=9)
+    ax.set_title(f"Pattern preview ({PATTERN_RES[1]}×{PATTERN_RES[0]} px){' MIRRORED L↔R' if mirror else ''}; "
+                 f"labels: easy axis {label_easy_deg:g}° · SLM {pol_angle(label_easy_deg):g}°", fontsize=9)
     return im
 
 
-def save_pattern(path, thetas, label_easy_deg=0.0):
+def save_pattern(path, thetas, label_easy_deg=0.0, mirror=False):
     """Save .npy (degrees), a preview .png and a .json with the parameters."""
-    pol = make_pattern(thetas, label_easy_deg)
+    pol = make_pattern(thetas, label_easy_deg, mirror=mirror)
     base = os.path.splitext(path)[0]
     np.save(base + ".npy", pol)
     fig = Figure(figsize=(8, 5.5), tight_layout=True)
     ax = fig.add_subplot(111)
-    im = draw_pattern(ax, pol, thetas, label_easy_deg)
+    im = draw_pattern(ax, pol, thetas, label_easy_deg, mirror)
     fig.colorbar(im, ax=ax, label="SLM value = easy axis (°)", shrink=0.7)
     FigureCanvas(fig).print_png(base + ".png")
     info = dict(app="twist_acquire", version=APP_VERSION,
@@ -358,7 +377,10 @@ def save_pattern(path, thetas, label_easy_deg=0.0):
                 rubbing_deg=0.0, regions_deg=list(thetas),
                 region_slm_deg=[pol_angle(t) for t in thetas],
                 label_easy_axis_deg=label_easy_deg,
-                label_slm_deg=pol_angle(label_easy_deg))
+                label_slm_deg=pol_angle(label_easy_deg),
+                mirrored=bool(mirror),
+                mirror_note="image flipped left-right (columns reversed), angles unchanged; "
+                "regions_deg listed left→right before the flip" if mirror else "")
     with open(base + ".json", "w") as f:
         json.dump(info, f, indent=1)
     return base + ".npy"
@@ -499,6 +521,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ahi = dspin(300, 1000, 720, 0, 10, " nm")
         self.expmode.currentIndexChanged.connect(self.mode_changed)
         self.label_easy = dspin(-90, 180, float(self.qs.value("label_easy", 0)), 1, 5, " °")
+        self.mirror = QtWidgets.QCheckBox("mirror L↔R")
+        self.mirror.setToolTip("Flip the pattern image left↔right (about the vertical axis) for a "
+                               "mirroring projection; SLM angle values are unchanged.")
+        self.mirror.setChecked(self.qs.value("mirror", "false") in (True, "true"))
         self.btn_pattern = QtWidgets.QPushButton("Generate pattern .npy…")
         self.btn_pattern.clicked.connect(self.generate_pattern)
         self._pat_timer = QtCore.QTimer(self); self._pat_timer.setSingleShot(True)
@@ -507,6 +533,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.regions.textChanged.connect(self._pat_timer.start)
         self.cell.currentIndexChanged.connect(self.cell_changed)
         self.label_easy.valueChanged.connect(self._pat_timer.start)
+        self.mirror.toggled.connect(self._pat_timer.start)
 
         form = QtWidgets.QFormLayout()
         form.addRow("Sample name", self.sample)
@@ -516,6 +543,7 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow(self.regions_label, self.regions)
         pr = QtWidgets.QHBoxLayout()
         pr.addWidget(QtWidgets.QLabel("label easy axis")); pr.addWidget(self.label_easy)
+        pr.addWidget(self.mirror)
         pr.addWidget(self.btn_pattern)
         form.addRow("  pattern", pr)
         form.addRow("Stage angles ρ (°)", self.rhos)
@@ -586,6 +614,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.regions.setToolTip("Angle between the two easy axes (assembly angle), one value"
                                 if u else "Pattern angles θ of the BY regions vs the rubbing")
         self.label_easy.setEnabled(not u)
+        self.mirror.setEnabled(not u)
         self.btn_pattern.setEnabled(not u)
         self.preview_pattern()
 
@@ -603,8 +632,7 @@ class MainWindow(QtWidgets.QMainWindow):
         thetas = parse_list(self.regions.text())
         if not thetas:
             raise ValueError("Give at least one region θ.")
-        if any(abs(abs(t) - 90) < 1e-6 for t in thetas):
-            raise ValueError("θ = ±90° gives a degenerate twist sense; use e.g. ±80°.")
+        check_patterned_thetas(thetas)
         return thetas
 
     def preview_pattern(self):
@@ -619,8 +647,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         try:
             thetas = self.pattern_thetas()
-            draw_pattern(self.ax, make_pattern(thetas, self.label_easy.value()),
-                         thetas, self.label_easy.value())
+            mir = self.mirror.isChecked()
+            draw_pattern(self.ax, make_pattern(thetas, self.label_easy.value(), mirror=mir),
+                         thetas, self.label_easy.value(), mir)
         except Exception as e:
             self.ax.set_axis_off()
             self.ax.set_title(f"Pattern preview: {e}", fontsize=9)
@@ -629,17 +658,20 @@ class MainWindow(QtWidgets.QMainWindow):
     def generate_pattern(self):
         try:
             thetas = self.pattern_thetas()
-            name = "twist_pattern_" + "_".join(f"{t:+g}" for t in thetas) + ".npy"
+            mir = self.mirror.isChecked()
+            name = ("twist_pattern_" + "_".join(f"{t:+g}" for t in thetas)
+                    + ("_mirrored" if mir else "") + ".npy")
             path, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self, "Save pattern", os.path.join(self.base.text(), name), "NumPy (*.npy)")
             if not path:
                 return
-            out = save_pattern(path, thetas, self.label_easy.value())
+            out = save_pattern(path, thetas, self.label_easy.value(), mir)
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Pattern", str(e)); return
         self.qs.setValue("label_easy", self.label_easy.value())
+        self.qs.setValue("mirror", mir)
         pols = ", ".join(f"{label_text(t)} → SLM {pol_angle(t):g}°" for t in thetas)
-        self.status.showMessage(f"Saved {out} (+ .png, .json): {pols}")
+        self.status.showMessage(f"Saved {out} (+ .png, .json){' MIRRORED L↔R' if mir else ''}: {pols}")
 
     def config(self):
         regions = parse_list(self.regions.text())
@@ -650,8 +682,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if uniform:
             if len(regions) != 1 or not 0 < abs(regions[0]) <= 90:
                 raise ValueError("Uniform cell: give one twist angle θ with 0 < |θ| ≤ 90°.")
-        elif any(abs(abs(t) - 90) < 1e-6 for t in regions):
-            raise ValueError("θ = ±90° gives a degenerate twist sense; use e.g. ±80°.")
+        else:
+            check_patterned_thetas(regions)
         return dict(
             cell="uniform" if uniform else "patterned",
             regions_deg=regions, rho_deg=rhos,
@@ -670,6 +702,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.qs.setValue(k, w.text())
         self.qs.setValue("order", self.order.currentData())
         self.qs.setValue("cell", self.cell.currentData())
+        self.qs.setValue("mirror", self.mirror.isChecked())
         for k, w in (("navg", self.navg), ("discard", self.discard), ("exp_x", self.exp_x), ("exp_p", self.exp_p),
                      ("maxexp", self.maxexp), ("sat", self.sat)):
             self.qs.setValue(k, w.value())
