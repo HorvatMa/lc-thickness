@@ -19,9 +19,18 @@ Cell type (setup option "Cell", stored as ``cell``):
   One "region" whose θ is the assembly angle; twist_app then gives W per
   plate from the twist deficit θ − |Φ| (equal plates).
 
+Optional 45° analyzer (setup option "45° analyzer", stored as ``analyzer_45``):
+at every ρ a third spectrum with the analyzer at A_diag = ±45° (``pol = "diag"``,
+``A_diag_lab_deg``). twist_app normalizes it with the crossed + parallel sum at
+the same ρ, T45 = S45/(S⊥ + S∥). It removes the ψ_rub–ψ_BY correlation of
+crossed spectra near a 90° twist and breaks the swapped-plates twin, so the
+twist sense is measured (see "2026-12-16 Anchoring fit - symbols and
+procedure", §9). +45° means the analyzer is turned from PARALLEL by 45° in the
+same rotation sense as θ.
+
 Conventions (see the note "Anchoring strength from twisted-cell spectra"):
-- polarizer fixed at P0 = 0° (defines the lab zero); analyzer at 90° (crossed)
-  or 0° (parallel);
+- polarizer fixed at P0 = 0° (defines the lab zero); analyzer at 90° (crossed),
+  0° (parallel) or A_diag = ±45° (45° option);
 - rotating the sample by ρ is equivalent to rotating both polarizers by −ρ, so
   the angles stored for the fit are P = −s·ρ, A = A_lab − s·ρ, where s = +1 if
   the stage angle increases in the same sense as θ (e.g. counter-clockwise as
@@ -138,7 +147,7 @@ class FakeSpectrometer:
                 psi_by, _, _ = tm._region_angles(st["theta"], p["delta"], p["W"],
                                                  6.2e-12, p["d"], p["psi"])
             rho = p["sense"] * st["rho"] * tm.DEG
-            A = (90.0 if st["pol"] == "crossed" else 0.0) * tm.DEG
+            A = A_LAB.get(st["pol"], st.get("A_diag", 45.0)) * tm.DEG
             T = tm.transmission(lam, self.dn(lam), p["d"], psi_by,
                                 psi_ex, -rho, A - rho)
             sig = self.lamp * T
@@ -174,15 +183,28 @@ def grab(spec, exposure_ms, n_avg, discard=0):
 
 
 # ------------------------------------------------------------------ steps
-ORDERS = {"pairs": "Crossed/parallel at each ρ",
-          "series": "All ρ crossed, then all ρ parallel (per region)"}
+ORDERS = {"pairs": "Crossed/parallel (/45°) at each ρ",
+          "series": "All ρ crossed, then all ρ parallel (then all ρ 45°), per region"}
+A_LAB = {"crossed": 90.0, "parallel": 0.0}   # analyzer lab angle; "diag": cfg["A_diag_lab_deg"]
+POL_TEXT = {"crossed": "CROSSED", "parallel": "PARALLEL"}
 
 
-def _sample_step(th, rho, pol):
+def pols(cfg):
+    """Polarizer settings measured at every ρ, in order."""
+    return ("crossed", "parallel") + (("diag",) if cfg.get("analyzer_45") else ())
+
+
+def pol_text(pol, cfg):
+    if pol == "diag":
+        return f"Analyzer at {cfg.get('A_diag_lab_deg', 45.0):+g}° (45° setting)"
+    return f"Polarizers {POL_TEXT[pol]}"
+
+
+def _sample_step(th, rho, pol, cfg=None):
     return dict(key=f"R{th:+g}_rho{rho:g}_{pol}", kind="sample", theta=th,
                 rho=rho, pol=pol,
                 text=f"Region θ = {th:+g}°\nStage ρ = {rho:g}°\n"
-                     f"Polarizers {pol.upper()}")
+                     f"{pol_text(pol, cfg or {})}")
 
 
 def build_steps(cfg):
@@ -190,7 +212,8 @@ def build_steps(cfg):
 
     cfg["order"]: "pairs" (crossed + parallel at each ρ; default, also for
     folders recorded before the option existed) or "series" (per region all ρ
-    crossed, then all ρ parallel).
+    crossed, then all ρ parallel). With cfg["analyzer_45"] a 45° spectrum is
+    added at every ρ (after the parallel one, or as a third series).
     """
     order = cfg.get("order", "pairs")
     if order not in ORDERS:
@@ -207,18 +230,24 @@ def build_steps(cfg):
                                f"Unblock the lamp."))
         if order == "pairs":
             for rho in cfg["rho_deg"]:
-                for pol in ("crossed", "parallel"):
-                    steps.append(_sample_step(th, rho, pol))
+                for pol in pols(cfg):
+                    steps.append(_sample_step(th, rho, pol, cfg))
         else:
             for rho in cfg["rho_deg"]:
-                steps.append(_sample_step(th, rho, "crossed"))
-            steps.append(dict(
-                key=f"switch_{th:+g}", kind="switch", theta=th,
-                text=f"Region θ = {th:+g}°: set analyzer PARALLEL.\n"
-                     f"Go back to ρ = {cfg['rho_deg'][0]:g}°, approaching every ρ "
-                     f"from the same side as in the crossed series."))
-            for rho in cfg["rho_deg"]:
-                steps.append(_sample_step(th, rho, "parallel"))
+                steps.append(_sample_step(th, rho, "crossed", cfg))
+            for pol in pols(cfg)[1:]:
+                what = ("set analyzer PARALLEL" if pol == "parallel" else
+                        f"set analyzer to {cfg.get('A_diag_lab_deg', 45.0):+g}° "
+                        f"(from parallel, in the {'same' if cfg.get('A_diag_lab_deg', 45.0) > 0 else 'opposite'} "
+                        f"sense as θ)")
+                steps.append(dict(
+                    key=f"switch_{th:+g}" if pol == "parallel" else f"switch_{pol}_{th:+g}",
+                    kind="switch", theta=th, pol=pol,
+                    text=f"Region θ = {th:+g}°: {what}.\n"
+                         f"Go back to ρ = {cfg['rho_deg'][0]:g}°, approaching every ρ "
+                         f"from the same side as in the crossed series."))
+                for rho in cfg["rho_deg"]:
+                    steps.append(_sample_step(th, rho, pol, cfg))
     steps.append(dict(key="dark_end", kind="dark", when="end",
                       text="Block the lamp (dark spectra, end)."))
     return steps
@@ -226,7 +255,7 @@ def build_steps(cfg):
 
 def angles(cfg, rho, pol):
     s = cfg["stage_sense"]
-    A_lab = 90.0 if pol == "crossed" else 0.0
+    A_lab = A_LAB[pol] if pol in A_LAB else float(cfg.get("A_diag_lab_deg", 45.0))
     return -s * rho, A_lab - s * rho
 
 
@@ -405,7 +434,8 @@ class Worker(QtCore.QObject):
     def dark_exposures(self):
         c = self.cfg
         if c["exposure_mode"] == "manual":
-            return sorted({c["exp_crossed_ms"], c["exp_parallel_ms"]})
+            return sorted({c["exp_crossed_ms"], c["exp_parallel_ms"]}
+                          | ({c.get("exp_diag_ms", c["exp_crossed_ms"])} if c.get("analyzer_45") else set()))
         if self.step.get("when") == "end":
             used = sorted({float(s["exposure_ms"]) for s in c.get("spectra", [])})
             if used:                      # end darks only at the exposures used
@@ -416,7 +446,7 @@ class Worker(QtCore.QObject):
         c = self.cfg
         sat = c["saturation_raw"]
         ladder = ladder_ms(c["max_exposure_ms"])
-        t = self.last_exp.get(pol, 10.0 if pol == "crossed" else 2.0)
+        t = self.last_exp.get(pol, {"crossed": 10.0, "diag": 5.0}.get(pol, 2.0))
         t = min(ladder, key=lambda x: abs(x - t))
         lo, hi = c["auto_lambda_nm"]
         for _ in range(12):
@@ -451,7 +481,8 @@ class Worker(QtCore.QObject):
             return ("dark", out)
         pol = st["pol"]
         if c["exposure_mode"] == "manual":
-            t = c["exp_crossed_ms"] if pol == "crossed" else c["exp_parallel_ms"]
+            t = {"crossed": c["exp_crossed_ms"], "parallel": c["exp_parallel_ms"]}.get(
+                pol, c.get("exp_diag_ms", c["exp_crossed_ms"]))
         else:
             t = self.auto_exposure(pol)
         self.status.emit(f"Acquiring {t:g} ms × {n} …")
@@ -513,6 +544,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.expmode = QtWidgets.QComboBox(); self.expmode.addItems(["Auto", "Manual"])
         self.exp_x = dspin(0.01, 100000, float(self.qs.value("exp_x", 200)), 2, 10, " ms")
         self.exp_p = dspin(0.01, 100000, float(self.qs.value("exp_p", 20)), 2, 10, " ms")
+        self.exp_d = dspin(0.01, 100000, float(self.qs.value("exp_d", 50)), 2, 10, " ms")
+        self.diag = QtWidgets.QCheckBox("also measure with the analyzer at 45°")
+        self.diag.setToolTip("Third spectrum at every ρ, normalized by crossed + parallel. Removes the "
+                             "ψ_rub–ψ_BY correlation near a 90° twist and fixes the twist sense.")
+        self.diag.setChecked(self.qs.value("diag", "false") in (True, "true"))
+        self.diag_sense = QtWidgets.QComboBox()
+        self.diag_sense.addItem("+45°: turned from parallel in the SAME sense as θ", 45.0)
+        self.diag_sense.addItem("−45°: turned from parallel OPPOSITE to θ", -45.0)
+        self.diag_sense.setCurrentIndex(1 if float(self.qs.value("diag_sense", 45.0)) < 0 else 0)
+        self.diag.toggled.connect(self.mode_changed)
         self.maxexp = dspin(0.01, 100000, float(self.qs.value("maxexp", 1000)), 2, 100, " ms")
         self.sat = QtWidgets.QSpinBox(); self.sat.setRange(1000, 65535)
         self.sat.setValue(int(self.qs.value("sat", 16000)))
@@ -549,11 +590,14 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("Stage angles ρ (°)", self.rhos)
         form.addRow("Stage sense", self.sense)
         form.addRow("Order", self.order)
+        form.addRow("45° analyzer", self.diag)
+        form.addRow("  45° sense", self.diag_sense)
         form.addRow("Averages per spectrum", self.navg)
         form.addRow("Discard first frames", self.discard)
         form.addRow("Exposure", self.expmode)
         form.addRow("  crossed", self.exp_x)
         form.addRow("  parallel", self.exp_p)
+        form.addRow("  45°", self.exp_d)
         form.addRow("  max (safety)", self.maxexp)
         form.addRow("  auto: target of saturation", self.target)
         ar = QtWidgets.QHBoxLayout(); ar.addWidget(self.alo); ar.addWidget(self.ahi)
@@ -621,6 +665,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def mode_changed(self, *_):
         manual = self.expmode.currentText() == "Manual"
         self.exp_x.setEnabled(manual); self.exp_p.setEnabled(manual)
+        self.exp_d.setEnabled(manual and self.diag.isChecked())
+        self.diag_sense.setEnabled(self.diag.isChecked())
         self.target.setEnabled(not manual)
 
     def pick_base(self):
@@ -692,6 +738,8 @@ class MainWindow(QtWidgets.QMainWindow):
             n_avg=self.navg.value(), discard_frames=self.discard.value(),
             exposure_mode="manual" if self.expmode.currentText() == "Manual" else "auto",
             exp_crossed_ms=self.exp_x.value(), exp_parallel_ms=self.exp_p.value(),
+            analyzer_45=self.diag.isChecked(), exp_diag_ms=self.exp_d.value(),
+            A_diag_lab_deg=float(self.diag_sense.currentData()),
             max_exposure_ms=self.maxexp.value(), saturation_raw=self.sat.value(),
             auto_target=self.target.value(),
             auto_lambda_nm=[self.alo.value(), self.ahi.value()])
@@ -703,7 +751,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.qs.setValue("order", self.order.currentData())
         self.qs.setValue("cell", self.cell.currentData())
         self.qs.setValue("mirror", self.mirror.isChecked())
-        for k, w in (("navg", self.navg), ("discard", self.discard), ("exp_x", self.exp_x), ("exp_p", self.exp_p),
+        self.qs.setValue("diag", self.diag.isChecked())
+        self.qs.setValue("diag_sense", float(self.diag_sense.currentData()))
+        for k, w in (("navg", self.navg), ("discard", self.discard), ("exp_x", self.exp_x), ("exp_p", self.exp_p), ("exp_d", self.exp_d),
                      ("maxexp", self.maxexp), ("sat", self.sat)):
             self.qs.setValue(k, w.value())
 
@@ -755,11 +805,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.steps = build_steps(self.meta)
         done = {s["key"] for s in self.meta["spectra"]} | {f"dark_{d['when']}" for d in self.meta["darks"]}
         moved = {s["theta"] for s in self.meta["spectra"]}
-        switched = {s["theta"] for s in self.meta["spectra"] if s["pol"] == "parallel"}
+        switched = {(s["theta"], s["pol"]) for s in self.meta["spectra"] if s["pol"] != "crossed"}
         for st in self.steps:
             st["done"] = (st["key"] in done
                           or (st["kind"] == "move" and st["theta"] in moved)
-                          or (st["kind"] == "switch" and st["theta"] in switched))
+                          or (st["kind"] == "switch"
+                              and (st["theta"], st.get("pol", "parallel")) in switched))
         for s in self.meta["spectra"]:
             self.last_exp[s["pol"]] = s["exposure_ms"]
         self.refresh_list()
@@ -818,6 +869,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if isinstance(self.spec, FakeSpectrometer):
             self.spec.state = (dict(dark=True) if st["kind"] == "dark" else
                                dict(dark=False, theta=st["theta"], rho=st["rho"], pol=st["pol"],
+                                    A_diag=self.meta.get("A_diag_lab_deg", 45.0),
                                     cell=self.meta.get("cell", "patterned")))
         self.busy = True
         self.btn_ok.setEnabled(False)

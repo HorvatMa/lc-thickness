@@ -206,7 +206,9 @@ def build_spectra(rows, mode, lam_col=0, int_col=1, ref_path=None,
     """Normalize the raw files.
 
     mode: "pair"  T = S/(S + S'), S' = same region and P, analyzer ±90°
-                  (T(P,A) + T(P,A+90°) = 1 for any lossless cell);
+                  (T(P,A) + T(P,A+90°) = 1 for any lossless cell); a file
+                  without such a partner (e.g. analyzer at 45°) is normalized
+                  by the sum of a ±90° pair at the same region and P;
           "lamp"  T = (S − D)/(R − D), R = parallel polarizers, no cell;
           "T"     files already contain T.
     Returns (list of Spectrum, list of warnings).
@@ -234,14 +236,23 @@ def build_spectra(rows, mode, lam_col=0, int_col=1, ref_path=None,
                        and abs(q.theta - r.theta) < 1e-6
                        and abs(((q.P - r.P) + 90) % 180 - 90) < 0.5
                        and abs(((q.A - r.A) % 180) - 90) < 0.5]
-            if not partner:
-                warn.append(f"{os.path.basename(r.path)}: no partner with "
-                            f"A ± 90° at the same P and θ; skipped.")
-                continue
-            lam2, I2 = raw[partner[0]]
-            S2 = np.interp(lam, lam2, I2, left=np.nan, right=np.nan) - D
             S = S - D
-            tot = S + S2
+            if partner:
+                lam2, I2 = raw[partner[0]]
+                tot = S + (np.interp(lam, lam2, I2, left=np.nan, right=np.nan) - D)
+            else:
+                # 45° spectrum: normalize by a crossed/parallel pair at the same θ, P
+                same = [j for j, q in enumerate(rows) if j != i
+                        and abs(q.theta - r.theta) < 1e-6
+                        and abs(((q.P - r.P) + 90) % 180 - 90) < 0.5]
+                pair = next(((j, k) for j in same for k in same if j < k
+                             and abs(((rows[j].A - rows[k].A) % 180) - 90) < 0.5), None)
+                if pair is None:
+                    warn.append(f"{os.path.basename(r.path)}: no partner with "
+                                f"A ± 90° at the same P and θ; skipped.")
+                    continue
+                tot = sum(np.interp(lam, raw[j][0], raw[j][1], left=np.nan, right=np.nan) - D
+                          for j in pair)
             T = np.full_like(S, np.nan)
             ok = np.isfinite(tot) & (tot > min_ref_fraction * np.nanmax(tot))
             T[ok] = S[ok] / tot[ok]
@@ -277,7 +288,9 @@ def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean", slm_corr
     Each spectrum: S = (I − D(t))/t, with I offset-corrected counts, D(t) the
     mean of the start and end dark at the same exposure t (if only one exposure
     is missing, the nearest dark is scaled ∝ t). Pairs crossed/parallel at the
-    same θ and ρ give T = S⊥/(S⊥ + S∥), returned at the crossed P, A.
+    same θ and ρ give T = S⊥/(S⊥ + S∥), returned at the crossed P, A. A 45°
+    spectrum (pol "diag", folders with ``analyzer_45``) at the same θ and ρ
+    gives a second spectrum T45 = S45/(S⊥ + S∥) at its own P, A.
     dark_choice: "mean" (start and end averaged), "start" or "end" (only that
     one; falls back to all darks, with a warning, if it is missing).
     slm_correction: for folders with the old SLM convention (see
@@ -348,6 +361,17 @@ def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean", slm_corr
         T[ok] = Sx[ok] / tot[ok]
         out.append(Spectrum(slm_corrected_theta(float(th)) if fix else float(th),
                             float(e["P"]), float(e["A"]), lam, T, e["file"]))
+        if (th, rho, "diag") in S:
+            lam3, Sd, e3 = S[(th, rho, "diag")]
+            Sd = np.interp(lam, lam3, Sd, left=np.nan, right=np.nan)
+            T45 = np.full_like(Sx, np.nan)
+            T45[ok] = Sd[ok] / tot[ok]
+            out.append(Spectrum(slm_corrected_theta(float(th)) if fix else float(th),
+                                float(e3["P"]), float(e3["A"]), lam, T45, e3["file"]))
+    n_diag = sum(1 for k in S if k[2] == "diag")
+    used = sum(1 for sp in out if "_diag" in sp.label)
+    if n_diag > used:
+        warn.append(f"{n_diag - used} 45° spectra without a crossed + parallel pair; skipped.")
     return out, warn, meta
 
 
@@ -756,8 +780,8 @@ def model_curves_free(pp, s: FitSettings, region_fits, lam_nm_list):
 
 
 def format_report_uniform(region_fits, sym, s: FitSettings, systematics=None,
-                          warnings=()):
-    L = ["=== Uniform cell (two equal plates, no pattern) ===",
+                          warnings=(), spectra=()):
+    L = diag_note(spectra) + ["=== Uniform cell (two equal plates, no pattern) ===",
          "θ = angle between the two easy axes (assembly angle); Φ = director twist.",
          "The joint fit (one weak BY plate + strong rubbed plate) does not apply and is not run.",
          ""]
@@ -765,7 +789,7 @@ def format_report_uniform(region_fits, sym, s: FitSettings, systematics=None,
         L.append(f"Free fit ({f.n_spectra} spectra): d = {f.d:.3f} ± {f.d_err:.3f} µm, "
                  f"ψ_rub = {f.psi_rub:.2f} ± {f.psi_rub_err:.2f}°, "
                  f"Φ = {f.phi:+.2f} ± {f.phi_err:.2f}°, rms = {f.rms:.4f}")
-        if abs(abs(f.phi) - 90) < 0.5:
+        if abs(abs(f.phi) - 90) < 0.5 and not n_diag_spectra(spectra):
             L.append("  (|Φ| ≈ 90°: the twist sense cannot be told from the spectra)")
         L.append(f"Deficit 2Δ = |θ| − |Φ| = {abs(f.theta):.1f} − {abs(f.phi):.2f} = "
                  f"{e['deficit']:+.2f} ± {e['deficit_err']:.2f}°  "
@@ -792,11 +816,23 @@ def format_report_uniform(region_fits, sym, s: FitSettings, systematics=None,
     return "\n".join(L)
 
 
+def n_diag_spectra(spectra):
+    """Number of spectra not taken with crossed or parallel polarizers (45° analyzer)."""
+    return sum(1 for sp in spectra
+               if min(abs(((sp.A - sp.P) % 180.0) - 90.0), abs(((sp.A - sp.P + 90.0) % 180.0) - 90.0)) > 1.0)
+
+
+def diag_note(spectra):
+    n = n_diag_spectra(spectra)
+    return ([f"{n} spectra with the analyzer at 45° (T45 = S45/(S⊥ + S∥)): they fix the twist "
+             "sense and decorrelate ψ_rub and ψ_BY.", ""] if n else [])
+
+
 def format_report(region_fits, jf: JointFit, pairs, s: FitSettings,
-                  systematics=None, warnings=()):
+                  systematics=None, warnings=(), spectra=()):
     if s.cell == "uniform":
-        return format_report_uniform(region_fits, pairs, s, systematics, warnings)
-    L = []
+        return format_report_uniform(region_fits, pairs, s, systematics, warnings, spectra)
+    L = diag_note(spectra)
     L.append("=== Free fit per region (no anchoring model) ===")
     L.append("θ_set = BY easy axis vs rubbing as patterned; Φ = ψ_rub − ψ_BY")
     for f in region_fits:

@@ -28,7 +28,7 @@ from matplotlib.figure import Figure
 import twist_model as tm
 from dispersion import MATERIALS
 
-NORM_MODES = [("pair", "Crossed + parallel pairs  T = S/(S+S′)"),
+NORM_MODES = [("pair", "Crossed + parallel pairs  T = S/(S+S′)  (45° files: S/(S⊥+S∥))"),
               ("lamp", "Lamp reference  T = (S−D)/(R−D)"),
               ("T", "Files already contain T")]
 COLS = ["θ_set (°)", "P (°)", "A (°)", "File"]
@@ -301,7 +301,9 @@ class MainWindow(QtWidgets.QMainWindow):
             w.setEnabled(False)
         self.cell.setCurrentIndex(max(self.cell.findData(meta.get("cell", "patterned")), 0))
         regions = sorted({sp.theta for sp in spectra})
-        msg = (f"{meta.get('sample', '')}: {len(spectra)} crossed/parallel pairs, "
+        nd = tm.n_diag_spectra(spectra)
+        msg = (f"{meta.get('sample', '')}: {len(spectra) - nd} crossed/parallel pairs"
+               + (f" + {nd} spectra at 45°" if nd else "") + ", "
                f"regions θ = {', '.join(f'{t:+g}°' for t in regions)}")
         if meta.get("simulated"):
             msg += "  [SIMULATED DATA]"
@@ -425,7 +427,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status.showMessage("Done.", 3000)
         self.result = res
         pp, rfs, jf, pairs, syst = res
-        txt = tm.format_report(rfs, jf, pairs, self.s, syst, self.warn)
+        txt = tm.format_report(rfs, jf, pairs, self.s, syst, self.warn, pp.spectra)
         if jf is not None and len(jf.thetas) == 1:
             txt = ("Single region: δ fixed, so W depends on the assembly angle. "
                    "Use ±θ regions for a calibrated W.\n\n" + txt)
