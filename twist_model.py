@@ -29,6 +29,10 @@ the pattern: both senses are tried (S_k or S_k ∓ 180°, i.e. |S_k| up to
 90° + |δ|) and the one that fits better is kept.
 
 The joint fit determines d, ψ_rub, δ and W from all spectra of all regions.
+A region is (group, θ), group = measurement folder, so several folders can be
+fitted together (W shared, ψ_rub per folder, δ shared or per folder). The
+written pattern angle can carry an uncertainty σ_θ (FitSettings.theta_err),
+fitted as a Gaussian prior on each region's angle (see fit_joint).
 Only b = K22/W (extrapolation length) is set by the optics; W scales with the
 K22 that is assumed.
 """
@@ -149,6 +153,17 @@ class Spectrum:
     lam_nm: np.ndarray
     T: np.ndarray
     label: str = ""
+    group: str = ""       # measurement folder (several folders can be fitted together)
+
+
+def region_keys(spectra):
+    """Regions as sorted (group, θ) keys: one region = one patterned area of one folder."""
+    return sorted({(sp.group, sp.theta) for sp in spectra})
+
+
+def region_name(key, multi=True):
+    g, t = key
+    return f"{g}: θ = {t:+.1f}°" if (g and multi) else f"θ = {t:+.1f}°"
 
 
 @dataclass
@@ -282,7 +297,8 @@ def slm_corrected_theta(theta):
     return 90.0 if v == -90.0 else v
 
 
-def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean", slm_correction=False):
+def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean", slm_correction=False,
+                     group=""):
     """Spectra from a twist_acquire measurement folder (measurement.json).
 
     Each spectrum: S = (I − D(t))/t, with I offset-corrected counts, D(t) the
@@ -295,6 +311,8 @@ def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean", slm_corr
     one; falls back to all darks, with a warning, if it is missing).
     slm_correction: for folders with the old SLM convention (see
     old_slm_convention), replace θ by the actual easy axis θ ∓ 90°.
+    group: label of the folder put on every spectrum (to fit several folders
+    together; "" for a single folder).
     Returns (list of Spectrum, warnings, metadata dict).
     """
     with open(os.path.join(folder, "measurement.json")) as f:
@@ -372,6 +390,8 @@ def load_measurement(folder, min_ref_fraction=0.05, dark_choice="mean", slm_corr
     used = sum(1 for sp in out if "_diag" in sp.label)
     if n_diag > used:
         warn.append(f"{n_diag - used} 45° spectra without a crossed + parallel pair; skipped.")
+    for sp in out:
+        sp.group = group
     return out, warn, meta
 
 
@@ -383,7 +403,7 @@ class FitSettings:
     lam_range: tuple = (450.0, 700.0) # nm
     d_range: tuple = (5.0, 40.0)      # µm, scan range
     free_ab: bool = True              # per-spectrum amplitude a and offset b
-    share_d: bool = True
+    share_d: bool = True              # used only if d_mode is None
     fit_delta: bool = True            # False: δ fixed at delta_fixed
     delta_fixed: float = 0.0          # deg
     psi_rub_guess: float = None       # deg; None = scan 0–180°
@@ -391,6 +411,16 @@ class FitSettings:
     cell: str = "patterned"           # "patterned" (BY regions, rubbed plate strong)
                                       # or "uniform" (two equal plates, θ = assembly angle)
     assembly_err: float = 0.5         # deg, uncertainty of θ for uniform cells
+    d_mode: str = None                # "all", "group" (per folder) or "region";
+                                      # None → "all" if share_d else "region"
+    share_delta: bool = True          # one δ for all folders (same patterned plate)
+    theta_err: float = 0.0            # deg, σ of the written pattern angle per region
+    theta_err_label: str = ""         # e.g. "live-corrected SLM, conservative"
+    exclude: tuple = ()               # (group, θ) regions left out of the fit
+    profile: bool = True              # profile over log W for the W interval
+
+    def dmode(self):
+        return self.d_mode or ("all" if self.share_d else "region")
 
 
 @dataclass
@@ -401,9 +431,16 @@ class Prepared:
     spectra: list
 
 
+def is_excluded(key, exclude):
+    g, t = key
+    return any(g == e[0] and abs(t - float(e[1])) < 1e-6 for e in exclude)
+
+
 def prepare(spectra, s: FitSettings):
     lams, dns, Ts, keep = [], [], [], []
     for sp in spectra:
+        if is_excluded((sp.group, sp.theta), s.exclude):
+            continue
         m = (np.isfinite(sp.T) & (sp.lam_nm >= s.lam_range[0])
              & (sp.lam_nm <= s.lam_range[1]))
         lam = sp.lam_nm[m] / 1000.0
@@ -494,6 +531,8 @@ def _scan_region(pp, idx, theta, s: FitSettings):
     return cands
 
 
+
+
 @dataclass
 class RegionFit:
     theta: float
@@ -505,6 +544,11 @@ class RegionFit:
     phi: float            # Φ = ψ_rub − ψ_BY, deg
     phi_err: float
     rms: float
+    group: str = ""
+
+    @property
+    def key(self):
+        return (self.group, self.theta)
 
 
 def _cov(r):
@@ -517,7 +561,7 @@ def _cov(r):
         return np.full((J.shape[1],) * 2, np.nan)
 
 
-def fit_region(pp, idx, theta, s: FitSettings, n_starts=6):
+def fit_region(pp, idx, theta, s: FitSettings, n_starts=6, group=""):
     """Free fit of one region: d, ψ_rub, Φ (no anchoring model)."""
     cands = _scan_region(pp, idx, theta, s)
 
@@ -540,30 +584,51 @@ def fit_region(pp, idx, theta, s: FitSettings, n_starts=6):
     e = np.sqrt(np.abs(np.diag(C)))
     d, psi, phi = best.x
     return RegionFit(theta, len(idx), d, e[0], psi % 90.0, e[1], phi, e[2],
-                     float(np.sqrt(np.mean(best.fun ** 2))))
+                     float(np.sqrt(np.mean(best.fun ** 2))), group)
+
+
+NAN = float("nan")
 
 
 @dataclass
 class JointFit:
-    thetas: list
-    d: list               # per region (equal if shared)
+    thetas: list          # per region (θ as patterned)
+    d: list               # per region (equal where shared)
     d_err: list
-    psi_rub: float
+    psi_rub: float        # first folder (all regions if one folder)
     psi_rub_err: float
-    delta: float          # δ, deg
-    delta_err: float
+    delta: float          # δ, deg (first δ; all regions if shared)
+    delta_err: float      # total (stat ⊕ pattern angle)
     W: float              # J/m²
-    logW_err: float
+    logW_err: float       # total, linearized
     b_um: float           # K22/W
     K22: float
     phi: list             # predicted Φ_k, deg
     lag: list             # Δ_k, deg
-    rms: float
-    ab: list
+    rms: float            # of the spectra only (no prior terms)
+    ab: list              # (a, b) per spectrum of pp
     at_bound: bool
     fit_delta: bool
     senses: list = None   # per region: None (short way) or ±1 = sign of S used
     alternatives: list = field(default_factory=list)  # other twist-sense fits (dicts)
+    groups: list = None           # folder of each region
+    psi_rub_r: list = None        # ψ_rub (deg, not wrapped) used for each region
+    psi_rub_err_r: list = None
+    delta_r: list = None          # δ used for each region
+    delta_err_r: list = None      # total
+    delta_err_stat_r: list = None
+    delta_fitted_r: list = None
+    theta_fit: list = None        # θ_k + ε_k (fitted pattern angle; = θ_k if σ_θ = 0)
+    eps_err: list = None
+    theta_err: float = 0.0
+    logW_err_stat: float = NAN
+    W_1s: tuple = (NAN, NAN)      # profile interval, Δχ² = 1 (nan: no limit within the fit bounds)
+    W_2s: tuple = (NAN, NAN)      # Δχ² = 4
+    d_mode: str = "all"
+
+    @property
+    def keys(self):
+        return list(zip(self.groups or [""] * len(self.thetas), self.thetas))
 
 
 def _region_angles(theta, delta, W, K22, d, psi_rub, sense=None):
@@ -582,22 +647,59 @@ def _region_angles(theta, delta, W, K22, d, psi_rub, sense=None):
     return psi_by, -np.sign(S) * phi_abs, D            # Φ = ψ_rub − ψ_BY
 
 
+def _psi_mean90(fits):
+    """Weighted circular mean (period 90°) of the free-fit ψ_rub, weights 1/σ²."""
+    ang = np.array([f.psi_rub for f in fits]) * 4 * DEG
+    w = 1.0 / np.maximum([f.psi_rub_err for f in fits], 0.01) ** 2
+    return (np.degrees(np.arctan2((w * np.sin(ang)).sum(),
+                                  (w * np.cos(ang)).sum())) / 4) % 90
+
+
 def fit_joint(pp, s: FitSettings, region_fits):
-    """Fit d, ψ_rub, δ, log10 W to all spectra with the anchoring model."""
-    thetas = sorted({sp.theta for sp in pp.spectra})
-    idx_of = {t: [i for i, sp in enumerate(pp.spectra) if sp.theta == t]
-              for t in thetas}
-    nreg = len(thetas)
-    fit_delta = s.fit_delta and nreg >= 2
-    nd = 1 if s.share_d else nreg
+    """Fit d, ψ_rub, δ, log10 W to all spectra with the anchoring model.
+
+    Regions are (folder, θ). W is shared by all regions. ψ_rub is fitted per
+    folder (every measurement is a separate mounting). δ is shared by all
+    folders (s.share_delta, same plate) or fitted per folder (only for folders
+    with ≥ 2 regions; else fixed at s.delta_fixed). d: s.dmode().
+
+    Pattern angle uncertainty (s.theta_err = σ_θ > 0): the written angle of
+    region k is θ_k + ε_k with a Gaussian prior ε_k ~ N(0, σ_θ²), added as
+    prior residuals ε_k/σ_θ·σ_r (σ_r = residual rms of the fit without ε).
+    The covariance and the W profile then include the pattern error.
+    """
+    keys = region_keys(pp.spectra)
+    thetas = [k[1] for k in keys]
+    rgroups = [k[0] for k in keys]
+    groups = sorted(set(rgroups))
+    gi = [groups.index(g) for g in rgroups]
+    nreg, ng = len(keys), len(groups)
+    idx_of = [[i for i, sp in enumerate(pp.spectra) if (sp.group, sp.theta) == k]
+              for k in keys]
+    dmode = s.dmode()
+    d_index = [0] * nreg if dmode == "all" else (gi if dmode == "group" else list(range(nreg)))
+    nd = max(d_index) + 1
+    if s.share_delta or ng == 1:
+        slots = [0] * nreg if (s.fit_delta and nreg >= 2) else [None] * nreg
+        nds = 1 if slots[0] is not None else 0
+    else:
+        fg = [g for g in groups if s.fit_delta and rgroups.count(g) >= 2]
+        slots = [fg.index(g) if g in fg else None for g in rgroups]
+        nds = len(fg)
+    fit_delta = nds > 0
+    npar0 = nd + ng + nds + 1
+    iW = npar0 - 1
+    use_eps = s.theta_err > 0
 
     def unpack(p):
-        p = list(p)
-        ds = p[:nd]; p = p[nd:]
-        psi = p.pop(0)
-        delta = p.pop(0) if fit_delta else s.delta_fixed
-        logW = p.pop(0)
-        return ds, psi, delta, logW
+        p = np.asarray(p, float)
+        eps = p[npar0:] if p.size > npar0 else np.zeros(nreg)
+        return p[:nd], p[nd:nd + ng], p[nd + ng:nd + ng + nds], p[iW], eps
+
+    def region_par(p, k):
+        ds, psis, deltas, logW, eps = unpack(p)
+        delta = deltas[slots[k]] if slots[k] is not None else s.delta_fixed
+        return ds[d_index[k]], psis[gi[k]], delta, logW, thetas[k] + eps[k]
 
     free = [k for k, t in enumerate(thetas) if free_sense(t)]
     sense_sets = []
@@ -606,62 +708,65 @@ def fit_joint(pp, s: FitSettings, region_fits):
         for j, k in enumerate(free):
             sv[k] = 1.0 if (c >> j) & 1 else -1.0
         sense_sets.append(sv)
-    senses = sense_sets[0]
 
-    def res(p, return_ab=False):
-        ds, psi, delta, logW = unpack(p)
-        out, abs_ = [], []
-        for k, t in enumerate(thetas):
-            d = ds[0] if s.share_d else ds[k]
-            psi_by, _, _ = _region_angles(t, delta, 10 ** logW, s.K22, d, psi,
-                                          senses[k])
-            r, ab = _residuals_angles(pp, idx_of[t], [d] * len(idx_of[t]),
-                                      [psi_by] * len(idx_of[t]), psi * DEG,
-                                      s.free_ab)
-            out.append(r); abs_.extend(ab)
+    def res(p, senses, sig=1.0, return_ab=False):
+        out, ab = [], [None] * len(pp.spectra)
+        for k in range(nreg):
+            d, psi, delta, logW, th = region_par(p, k)
+            psi_by, _, _ = _region_angles(th, delta, 10 ** logW, s.K22, d, psi, senses[k])
+            r, abk = _residuals_angles(pp, idx_of[k], [d] * len(idx_of[k]),
+                                       [psi_by] * len(idx_of[k]), psi * DEG, s.free_ab)
+            out.append(r)
+            for i, a in zip(idx_of[k], abk):
+                ab[i] = a
+        if len(p) > npar0:
+            out.append(np.asarray(p[npar0:]) / s.theta_err * sig)
         r = np.concatenate(out)
-        return (r, abs_) if return_ab else r
+        return (r, ab) if return_ab else r
 
-    rf = {f.theta: f for f in region_fits}
-    d0 = [np.mean([f.d for f in region_fits])] if s.share_d else \
-         [rf[t].d for t in thetas]
-    # ψ_rub is defined only mod 90° (T is even in Δn: a director field
-    # rotated by 90° gives the same spectra). Weighted circular mean with
-    # period 90°, weights 1/σ²; every region value is also tried as a start.
-    ang = np.array([f.psi_rub for f in region_fits]) * 4 * DEG
-    w = 1.0 / np.maximum([f.psi_rub_err for f in region_fits], 0.01) ** 2
-    psi_mean = (np.degrees(np.arctan2((w * np.sin(ang)).sum(),
-                                      (w * np.cos(ang)).sum())) / 4) % 90
-    psi_starts = [psi_mean] + [psi_mean + ((f.psi_rub - psi_mean + 45) % 90 - 45)
-                               for f in region_fits]
-    psi0 = psi_mean
+    rf = {f.key: f for f in region_fits}
+    d0 = [float(np.mean([rf[keys[k]].d for k in range(nreg) if d_index[k] == j]))
+          for j in range(nd)]
+    pl = []
+    for g in groups:
+        fs = [rf[k] for k in keys if k[0] == g]
+        m = _psi_mean90(fs)
+        pl.append([m] + [m + ((f.psi_rub - m + 45) % 90 - 45) for f in fs])
+    nst = max(len(x) for x in pl)
+    psi_starts = [[pl[g][min(j, len(pl[g]) - 1)] for g in range(ng)] for j in range(nst)]
+    psi0 = [x[0] for x in pl]
 
-    lo = [s.d_range[0]] * nd + [psi0 - 60] + ([-20.0] if fit_delta else []) + [-9.0]
-    hi = [s.d_range[1]] * nd + [psi0 + 60] + ([20.0] if fit_delta else []) + [-1.0]
-    best_of = []                   # (least_squares result, senses) per sense set
-    starts = [(p0, w0, dl0) for p0 in psi_starts
+    lo = [s.d_range[0]] * nd + [p - 60 for p in psi0] + [-20.0] * nds + [-9.0]
+    hi = [s.d_range[1]] * nd + [p + 60 for p in psi0] + [20.0] * nds + [-1.0]
+    xs = [0.1] * nd + [1.0] * ng + [1.0] * nds + [0.3]
+    starts = [(ps, w0, dl0) for ps in psi_starts
               for w0 in (-7.0, -6.0, -5.0, -4.0, -3.0)
               for dl0 in ((-2.0, 0.0, 2.0) if fit_delta else (None,))]
+    best_of = []                   # (least_squares result, senses) per sense set
     for senses in sense_sets:      # both twist senses for |θ| near 90°
         best = None
-        for p0, logW0, dl0 in starts:
-            x0 = list(d0) + [p0] + ([dl0] if fit_delta else []) + [logW0]
-            r = least_squares(res, x0, bounds=(lo, hi),
-                              x_scale=[0.1] * nd + [1.0] + ([1.0] if fit_delta else []) + [0.3])
+        for ps, logW0, dl0 in starts:
+            x0 = list(d0) + list(ps) + [dl0] * nds + [logW0]
+            r = least_squares(lambda p: res(p, senses), x0, bounds=(lo, hi), x_scale=xs)
             if best is None or r.cost < best.cost:
                 best = r
         best_of.append((best, senses))
 
-    def summary(r, senses):
-        ds, psi, delta, logW = unpack(r.x)
+    def region_results(p, senses):
         phis, lags = [], []
-        for k, t in enumerate(thetas):
-            d = ds[0] if s.share_d else ds[k]
-            _, phi, D = _region_angles(t, delta, 10 ** logW, s.K22, d, psi, senses[k])
-            phis.append(np.degrees(phi)); lags.append(np.degrees(D))
+        for k in range(nreg):
+            d, psi, delta, logW, th = region_par(p, k)
+            _, phi, D = _region_angles(th, delta, 10 ** logW, s.K22, d, psi, senses[k])
+            phis.append(float(np.degrees(phi))); lags.append(float(np.degrees(D)))
+        return phis, lags
+
+    def summary(r, senses):
+        _, psis, deltas, logW, _ = unpack(r.x)
+        phis, lags = region_results(r.x, senses)
         short = all(abs(p) + D <= 90.0 + 1e-9 for p, D in zip(phis, lags))
         return dict(senses=list(senses), rms=float(np.sqrt(np.mean(r.fun ** 2))),
-                    W=10 ** logW, delta=delta, psi_rub=psi % 90, phi=phis, lag=lags,
+                    W=10 ** logW, delta=float(deltas[0]) if nds else s.delta_fixed,
+                    psi_rub=float(psis[0] % 90), phi=phis, lag=lags,
                     short_way=short, cost=r.cost)
 
     # The twist sense of a region near 90° is often not set by the spectra:
@@ -676,69 +781,134 @@ def fit_joint(pp, s: FitSettings, region_fits):
                 min(tied, key=lambda i: sums[i]["cost"]))
     best, senses = best_of[pick]
     alternatives = [dict(x, tied=i in tied) for i, x in enumerate(sums) if i != pick]
-    C = _cov(best)
+
+    n_data = best.fun.size
+    s2 = float(np.sum(best.fun ** 2) / max(n_data - npar0, 1))
+    sig = np.sqrt(s2)
+    C_stat = _cov(best)
+    LO, HI, XS = list(lo), list(hi), list(xs)
+    final = best
+    C = C_stat
+    if use_eps:
+        b_eps = max(10 * s.theta_err, 2.0)
+        LO += [-b_eps] * nreg; HI += [b_eps] * nreg; XS += [1.0] * nreg
+        f2 = lambda p: res(p, senses, sig)
+        cands = [list(best.x) + [0.0] * nreg]
+        cands += [list(best.x[:iW]) + [w0] + [0.0] * nreg for w0 in (-6.0, -5.0, -4.0)
+                  if abs(w0 - best.x[iW]) > 0.3]
+        final = min((least_squares(f2, x0, bounds=(LO, HI), x_scale=XS) for x0 in cands),
+                    key=lambda r: r.cost)
+        J = final.jac
+        try:
+            C = np.linalg.pinv(J.T @ J) * s2
+        except np.linalg.LinAlgError:
+            C = np.full((J.shape[1],) * 2, np.nan)
+
+    # ---- profile over log W (other parameters, incl. ε, re-minimized)
+    c0 = final.cost
+    cache = {}
+
+    def dchi(logW):
+        if logW not in cache:
+            q0 = np.clip(np.delete(final.x, iW), np.delete(LO, iW) + 1e-9,
+                         np.delete(HI, iW) - 1e-9)
+            fr = lambda q: res(np.insert(q, iW, logW), senses, sig)
+            r = least_squares(fr, q0, bounds=(np.delete(LO, iW), np.delete(HI, iW)),
+                              x_scale=np.delete(XS, iW))
+            cache[logW] = 2.0 * (r.cost - c0) / s2
+        return cache[logW]
+
+    def limit(level, direction):
+        x0 = final.x[iW]
+        b = LO[iW] if direction < 0 else HI[iW]
+        if abs(b - x0) < 0.02 or dchi(b) < level:
+            return NAN
+        a_, b_ = x0, b
+        for _ in range(9):
+            m = 0.5 * (a_ + b_)
+            if dchi(m) < level:
+                a_ = m
+            else:
+                b_ = m
+        return 10 ** (0.5 * (a_ + b_))
+
+    W_1s, W_2s = (NAN, NAN), (NAN, NAN)
+    if s.profile:
+        W_1s = (limit(1.0, -1), limit(1.0, +1))
+        W_2s = (limit(4.0, -1), limit(4.0, +1))
+
     e = np.sqrt(np.abs(np.diag(C)))
-    ds, psi, delta, logW = unpack(best.x)
-    de = list(e[:nd])
-    psi_e = e[nd]
-    delta_e = e[nd + 1] if fit_delta else 0.0
-    logW_e = e[-1]
+    es = np.sqrt(np.abs(np.diag(C_stat)))
+    ds, psis, deltas, logW, eps = unpack(final.x)
     W = 10 ** logW
-    phis, lags = [], []
-    for k, t in enumerate(thetas):
-        d = ds[0] if s.share_d else ds[k]
-        _, phi, D = _region_angles(t, delta, W, s.K22, d, psi, senses[k])
-        phis.append(np.degrees(phi)); lags.append(np.degrees(D))
-    _, ab = res(best.x, return_ab=True)
-    at_bound = logW > hi[-1] - 0.05 or logW < lo[-1] + 0.05
-    dl = ds * nreg if s.share_d else ds
-    dle = de * nreg if s.share_d else de
-    return JointFit(thetas, list(dl), list(dle), psi % 90, psi_e, delta,
-                    delta_e, W, logW_e, s.K22 / W * 1e6, s.K22, phis, lags,
-                    float(np.sqrt(np.mean(best.fun ** 2))), ab, at_bound,
-                    fit_delta, list(senses), alternatives)
+    phis, lags = region_results(final.x, senses)
+    _, ab = res(final.x, senses, sig, return_ab=True)
+    at_bound = logW > hi[iW] - 0.05 or logW < lo[iW] + 0.05
+    d_r = [float(ds[d_index[k]]) for k in range(nreg)]
+    de_r = [float(e[d_index[k]]) for k in range(nreg)]
+    psi_r = [float(psis[gi[k]]) for k in range(nreg)]
+    psie_r = [float(e[nd + gi[k]]) for k in range(nreg)]
+    dl_r = [float(deltas[slots[k]]) if slots[k] is not None else s.delta_fixed
+            for k in range(nreg)]
+    dle_r = [float(e[nd + ng + slots[k]]) if slots[k] is not None else 0.0 for k in range(nreg)]
+    dls_r = [float(es[nd + ng + slots[k]]) if slots[k] is not None else 0.0 for k in range(nreg)]
+    eps_err = [float(x) for x in e[npar0:]] if use_eps else [0.0] * nreg
+    rms = float(np.sqrt(np.mean(final.fun[:n_data] ** 2)))
+    return JointFit(list(thetas), d_r, de_r, psi_r[0] % 90, psie_r[0], dl_r[0], dle_r[0],
+                    W, float(e[iW]), s.K22 / W * 1e6, s.K22, phis, lags, rms, ab,
+                    bool(at_bound), fit_delta, list(senses), alternatives,
+                    groups=list(rgroups), psi_rub_r=psi_r, psi_rub_err_r=psie_r,
+                    delta_r=dl_r, delta_err_r=dle_r, delta_err_stat_r=dls_r,
+                    delta_fitted_r=[sl is not None for sl in slots],
+                    theta_fit=[float(t + x) for t, x in zip(thetas, eps)], eps_err=eps_err,
+                    theta_err=s.theta_err, logW_err_stat=float(es[iW]),
+                    W_1s=W_1s, W_2s=W_2s, d_mode=dmode)
 
 
 def model_curves(pp, s: FitSettings, jf: JointFit, lam_nm_list):
     """Fitted T on the full λ grid of each spectrum (for plotting/saving)."""
+    keys = jf.keys
     out = []
-    k_ab = 0
-    for t_i, t in enumerate(jf.thetas):
-        d = jf.d[t_i]
-        sense = jf.senses[t_i] if jf.senses else None
-        psi_by, _, _ = _region_angles(t, jf.delta, jf.W, s.K22, d, jf.psi_rub, sense)
-        for i, sp in enumerate(pp.spectra):
-            if sp.theta != t:
-                continue
-            lam_um = lam_nm_list[i] / 1000.0
-            m = transmission(lam_um, s.dn_func(lam_um), d, psi_by,
-                             jf.psi_rub * DEG, sp.P * DEG, sp.A * DEG)
-            a, b = jf.ab[k_ab]; k_ab += 1
-            out.append((i, a * m + b))
-    out.sort(key=lambda x: x[0])
-    return [m for _, m in out]
+    for i, sp in enumerate(pp.spectra):
+        k = keys.index((sp.group, sp.theta))
+        sense = jf.senses[k] if jf.senses else None
+        psi_by, _, _ = _region_angles(jf.theta_fit[k], jf.delta_r[k], jf.W, s.K22,
+                                      jf.d[k], jf.psi_rub_r[k], sense)
+        lam_um = lam_nm_list[i] / 1000.0
+        m = transmission(lam_um, s.dn_func(lam_um), jf.d[k], psi_by,
+                         jf.psi_rub_r[k] * DEG, sp.P * DEG, sp.A * DEG)
+        a, b = jf.ab[i]
+        out.append(a * m + b)
+    return out
 
 
-def pair_estimate(region_fits, K22):
-    """Analytic cross-check from a ±θ pair of free region fits.
+def pair_estimate(region_fits, K22, theta_err=0.0):
+    """Analytic cross-check from ±θ pairs of free region fits (within one folder).
 
     |Φ±| = θ ± δ − Δ±  →  Δ ≈ θ − (|Φ+| + |Φ−|)/2,  δ ≈ (|Φ+| − |Φ−|)/2.
-    Returns list of dicts (one per ±θ pair found). Skipped for |θ| near 90°
-    (twist sense not set by the pattern; ±90° is the same easy axis).
+    σ_Δ = ½ √(σ_Φ+² + σ_Φ−² + 2σ_θ²) (σ_θ: written pattern angle, per region).
+    W_lo2: 2σ lower bound (from Δ + 2σ_Δ); W_max: largest W this pair can
+    resolve (Δ = 2σ_Δ). Skipped for |θ| near 90° (twist sense not set by the
+    pattern; ±90° is the same easy axis).
     """
     out = []
-    by = {round(f.theta, 6): f for f in region_fits}
-    for t in sorted({round(f.theta, 6) for f in region_fits
-                     if f.theta > 0 and not free_sense(f.theta)}):
-        if t in by and round(-t, 6) in by:
-            fp, fm = by[t], by[round(-t, 6)]
-            pa, ma = abs(fp.phi), abs(fm.phi)
-            D = t - (pa + ma) / 2
-            dlt = (pa - ma) / 2
-            d = (fp.d + fm.d) / 2
-            W = W_from_twist((pa + ma) / 2 * DEG, D * DEG, K22, d) if D > 0 else np.inf
-            D_err = 0.5 * np.hypot(fp.phi_err, fm.phi_err)
-            out.append(dict(theta=t, lag=D, lag_err=D_err, delta=dlt, d=d, W=W))
+    by = {(f.group, round(f.theta, 6)): f for f in region_fits}
+    for g, t in sorted({(f.group, round(f.theta, 6)) for f in region_fits
+                        if f.theta > 0 and not free_sense(f.theta)}):
+        if (g, -t) not in by:
+            continue
+        fp, fm = by[(g, t)], by[(g, -t)]
+        pa, ma = abs(fp.phi), abs(fm.phi)
+        D = t - (pa + ma) / 2
+        dlt = (pa - ma) / 2
+        d = (fp.d + fm.d) / 2
+        phi_m = (pa + ma) / 2
+        D_err = 0.5 * float(np.sqrt(fp.phi_err ** 2 + fm.phi_err ** 2 + 2 * theta_err ** 2))
+        W = W_from_twist(phi_m * DEG, D * DEG, K22, d) if D > 0 else np.inf
+        W_lo2 = W_from_twist(phi_m * DEG, (max(D, 0.0) + 2 * D_err) * DEG, K22, d)
+        W_max = W_from_twist((t - 2 * D_err) * DEG, 2 * D_err * DEG, K22, d)
+        out.append(dict(group=g, theta=t, lag=D, lag_err=D_err, delta=dlt, d=d, W=W,
+                        W_lo2=W_lo2, W_max=W_max, resolved=bool(D >= 2 * D_err)))
     return out
 
 
@@ -756,8 +926,8 @@ def symmetric_estimate(f: RegionFit, K22, assembly_err):
     err = float(np.hypot(f.phi_err, assembly_err))
     W_of = lambda dd: (W_from_twist(phi * DEG, dd / 2 * DEG, K22, f.d)
                        if dd > 0 else np.inf)
-    out = dict(theta=f.theta, phi=phi, deficit=deficit, deficit_err=err, d=f.d,
-               W=np.nan, W_lo=np.nan, W_hi=np.nan, lower_bound=False)
+    out = dict(theta=f.theta, group=f.group, phi=phi, deficit=deficit, deficit_err=err,
+               d=f.d, W=np.nan, W_lo=np.nan, W_hi=np.nan, lower_bound=False)
     if deficit < err:
         out.update(lower_bound=True, W_lo=W_of(max(deficit, 0.0) + err))
     else:
@@ -770,7 +940,7 @@ def model_curves_free(pp, s: FitSettings, region_fits, lam_nm_list):
     out = [None] * len(pp.spectra)
     for f in region_fits:
         for i, sp in enumerate(pp.spectra):
-            if sp.theta != f.theta:
+            if (sp.group, sp.theta) != f.key:
                 continue
             args = (f.d, (f.psi_rub - f.phi) * DEG, f.psi_rub * DEG, sp.P * DEG, sp.A * DEG)
             a, b = _ab(transmission(pp.lam[i], pp.dn[i], *args), pp.T[i], s.free_ab)
@@ -779,14 +949,28 @@ def model_curves_free(pp, s: FitSettings, region_fits, lam_nm_list):
     return out
 
 
+def _multi(region_fits):
+    return len({f.group for f in region_fits}) > 1
+
+
+def _excluded_lines(s: FitSettings):
+    if not s.exclude:
+        return []
+    return ["Regions left out: " + "; ".join(region_name((g, float(t)), bool(g))
+                                             for g, t in s.exclude), ""]
+
+
 def format_report_uniform(region_fits, sym, s: FitSettings, systematics=None,
                           warnings=(), spectra=()):
-    L = diag_note(spectra) + ["=== Uniform cell (two equal plates, no pattern) ===",
+    multi = _multi(region_fits)
+    L = diag_note(spectra) + _excluded_lines(s) + [
+         "=== Uniform cell (two equal plates, no pattern) ===",
          "θ = angle between the two easy axes (assembly angle); Φ = director twist.",
          "The joint fit (one weak BY plate + strong rubbed plate) does not apply and is not run.",
          ""]
     for f, e in zip(region_fits, sym):
-        L.append(f"Free fit ({f.n_spectra} spectra): d = {f.d:.3f} ± {f.d_err:.3f} µm, "
+        L.append((region_name(f.key) + ", " if multi else "")
+                 + f"Free fit ({f.n_spectra} spectra): d = {f.d:.3f} ± {f.d_err:.3f} µm, "
                  f"ψ_rub = {f.psi_rub:.2f} ± {f.psi_rub_err:.2f}°, "
                  f"Φ = {f.phi:+.2f} ± {f.phi_err:.2f}°, rms = {f.rms:.4f}")
         if abs(abs(f.phi) - 90) < 0.5 and not n_diag_spectra(spectra):
@@ -828,45 +1012,92 @@ def diag_note(spectra):
              "sense and decorrelate ψ_rub and ψ_BY.", ""] if n else [])
 
 
+def _fmt_W_interval(jf: JointFit):
+    """Text for the profile intervals of W."""
+    out = []
+    for name, (a, b) in (("1σ", jf.W_1s), ("2σ", jf.W_2s)):
+        if np.isfinite(a) and np.isfinite(b):
+            out.append(f"{name}: {a:.3g} – {b:.3g}")
+        elif np.isfinite(a):
+            out.append(f"{name}: > {a:.3g}")
+        elif np.isfinite(b):
+            out.append(f"{name}: < {b:.3g}")
+        else:
+            out.append(f"{name}: not limited")
+    return "; ".join(out)
+
+
 def format_report(region_fits, jf: JointFit, pairs, s: FitSettings,
                   systematics=None, warnings=(), spectra=()):
     if s.cell == "uniform":
         return format_report_uniform(region_fits, pairs, s, systematics, warnings, spectra)
-    L = diag_note(spectra)
+    multi = _multi(region_fits)
+    L = diag_note(spectra) + _excluded_lines(s)
+    if s.theta_err > 0:
+        L += [f"Pattern angle σ_θ = {s.theta_err:.2f}° per region"
+              + (f" ({s.theta_err_label})" if s.theta_err_label else "")
+              + ": included in the joint fit as a prior on each region's written angle.", ""]
+    else:
+        L += ["Pattern angles taken as exact (σ_θ = 0, fit-limited).", ""]
     L.append("=== Free fit per region (no anchoring model) ===")
     L.append("θ_set = BY easy axis vs rubbing as patterned; Φ = ψ_rub − ψ_BY")
     for f in region_fits:
-        L.append(f"θ = {f.theta:+.1f}°  ({f.n_spectra} spectra): d = {f.d:.3f} ± {f.d_err:.3f} µm, "
+        L.append(f"{region_name(f.key, multi)}  ({f.n_spectra} spectra): d = {f.d:.3f} ± {f.d_err:.3f} µm, "
                  f"ψ_rub = {f.psi_rub:.2f} ± {f.psi_rub_err:.2f}°, "
                  f"Φ = {f.phi:+.2f} ± {f.phi_err:.2f}°, rms = {f.rms:.4f}"
                  + ("  (|θ| near 90°: sign of Φ not determined)" if free_sense(f.theta) else ""))
     for f in region_fits:
         if abs(f.theta) > 1 and not free_sense(f.theta) and np.sign(f.phi) == np.sign(f.theta):
-            L.append(f"  ! θ = {f.theta:+.0f}°: twist sign opposite to the expected (Φ ≈ −θ). "
+            L.append(f"  ! {region_name(f.key, multi)}: twist sign opposite to the expected (Φ ≈ −θ). "
                      "Check that P/A angles and θ use the same rotation sense.")
     L.append("")
     L.append("=== Joint fit with anchoring (Rapini–Papoular, rubbed plate strong) ===")
-    if s.share_d:
+    keys = jf.keys
+    groups = sorted(set(jf.groups or [""]))
+    if jf.d_mode == "all" or len(set(jf.d)) == 1:
         L.append(f"d       = {jf.d[0]:.3f} ± {jf.d_err[0]:.3f} µm (shared)")
+    elif jf.d_mode == "group":
+        for g in groups:
+            k = [i for i, kk in enumerate(keys) if kk[0] == g][0]
+            L.append(f"d({g}) = {jf.d[k]:.3f} ± {jf.d_err[k]:.3f} µm")
     else:
-        for t, d, e in zip(jf.thetas, jf.d, jf.d_err):
-            L.append(f"d(θ={t:+.0f}°) = {d:.3f} ± {e:.3f} µm")
-    L.append(f"ψ_rub   = {jf.psi_rub:.2f} ± {jf.psi_rub_err:.2f}° (lab, mod 90°: spectra cannot tell the director from its normal)")
-    if jf.fit_delta:
-        L.append(f"δ       = {jf.delta:+.2f} ± {jf.delta_err:.2f}° (pattern rotation vs rubbing)")
-    else:
-        L.append(f"δ       = {jf.delta:+.2f}° FIXED (single region: W is only as good as this assumption)")
+        for k, key in enumerate(keys):
+            L.append(f"d({region_name(key, multi)}) = {jf.d[k]:.3f} ± {jf.d_err[k]:.3f} µm")
+    for g in groups:
+        k = [i for i, kk in enumerate(keys) if kk[0] == g][0]
+        L.append(f"ψ_rub{('(' + g + ')') if multi else ''}   = {jf.psi_rub_r[k] % 90:.2f} ± "
+                 f"{jf.psi_rub_err_r[k]:.2f}° (lab, mod 90°: spectra cannot tell the director from its normal)")
+    shared_delta = len({(round(x, 9), f) for x, f in zip(jf.delta_r, jf.delta_fitted_r)}) == 1
+    seen = set()
+    for k, key in enumerate(keys):
+        tag = "" if (shared_delta or not multi) else f"({key[0]})"
+        if tag in seen:
+            continue
+        seen.add(tag)
+        if jf.delta_fitted_r[k]:
+            pat = (f", stat {jf.delta_err_stat_r[k]:.2f}°" if jf.theta_err > 0 else "")
+            L.append(f"δ{tag}       = {jf.delta_r[k]:+.2f} ± {jf.delta_err_r[k]:.2f}°{pat} "
+                     "(pattern rotation vs rubbing" + (", shared by all folders)" if multi and shared_delta else ")"))
+        else:
+            L.append(f"δ{tag}       = {jf.delta_r[k]:+.2f}° FIXED (one region: W is only as good as this assumption)")
     rel = np.log(10) * jf.logW_err
-    L.append(f"W       = {jf.W:.3g} J/m²  (+{(np.exp(rel) - 1) * 100:.0f} / −{(1 - np.exp(-rel)) * 100:.0f} %)"
-             f"   with K22 = {jf.K22 * 1e12:.2f} pN")
+    L.append(f"W       = {jf.W:.3g} J/m²   with K22 = {jf.K22 * 1e12:.2f} pN")
+    L.append(f"  profile (Δχ² = 1 / 4): {_fmt_W_interval(jf)} J/m²")
+    if not jf.at_bound:
+        L.append(f"  linearized: +{(np.exp(rel) - 1) * 100:.0f} / −{(1 - np.exp(-rel)) * 100:.0f} %"
+                 + (f" (stat only: ×/÷ {np.exp(np.log(10) * jf.logW_err_stat):.2f})" if jf.theta_err > 0 else ""))
     L.append(f"b=K22/W = {jf.b_um:.3g} µm  (independent of K22)")
     senses = jf.senses or [None] * len(jf.thetas)
-    for t, phi, D, sv in zip(jf.thetas, jf.phi, jf.lag, senses):
+    for k, (key, phi, D, sv) in enumerate(zip(keys, jf.phi, jf.lag, senses)):
         note = ""
         if sv is not None:
             way = "long way" if abs(phi) + D > 90.0 + 1e-6 else "short way"
             note = f"  (twist sense from the fit: Φ {'<' if sv > 0 else '>'} 0, {way})"
-        L.append(f"  region θ = {t:+.1f}°: Φ = {phi:+.2f}°, lag Δ = {D:.2f}°{note}")
+        eps = ""
+        if jf.theta_err > 0:
+            eps = (f", written angle θ + ε = {jf.theta_fit[k]:+.2f}° "
+                   f"(ε = {jf.theta_fit[k] - key[1]:+.2f} ± {jf.eps_err[k]:.2f}°)")
+        L.append(f"  region {region_name(key, multi)}: Φ = {phi:+.2f}°, lag Δ = {D:.2f}°{eps}{note}")
     if any(sv is not None for sv in senses):
         L.append(f"  |θ| ≥ {NEAR90:g}°: twist sense not set by the pattern; both senses fitted.")
         tied = [a for a in jf.alternatives if a["tied"]]
@@ -875,24 +1106,45 @@ def format_report(region_fits, jf: JointFit, pairs, s: FitSettings,
                      " short way assumed. Other sense:")
             for a in tied:
                 L.append("      " + ", ".join(
-                    f"θ = {t:+.1f}°: Φ = {p:+.2f}°, Δ = {D:.2f}°"
-                    for t, p, D, sv in zip(jf.thetas, a["phi"], a["lag"], a["senses"])
+                    f"{region_name(key, multi)}: Φ = {p:+.2f}°, Δ = {D:.2f}°"
+                    for key, p, D, sv in zip(keys, a["phi"], a["lag"], a["senses"])
                     if sv is not None)
                     + f"  →  W = {a['W']:.3g} J/m², δ = {a['delta']:+.2f}°, rms = {a['rms']:.4f}")
             L.append("    For one region with δ fixed, W differs between the senses only through "
                      "|S| = 90° ± δ (same W at θ = 90°, δ = 0).")
     L.append(f"rms residual = {jf.rms:.4f}")
+    if jf.theta_err > 0:
+        pulls = [(key, (tf - key[1]) / jf.theta_err) for key, tf in zip(keys, jf.theta_fit)]
+        bad = [(key, z) for key, z in pulls if abs(z) > 2]
+        if bad:
+            L.append("  ! Pattern-angle prior strained: the spectra need "
+                     + ", ".join(f"ε = {z * jf.theta_err:+.2f}° ({z:+.1f}σ_θ) at {region_name(key, multi)}"
+                                 for key, z in bad)
+                     + f". σ_θ = {jf.theta_err:.2f}° looks too small for these data (e.g. a pattern "
+                     "written without the live correction), or there is a fit systematic. "
+                     "The W limits then lean on the prior.")
     if jf.at_bound:
+        lo2 = jf.W_2s[0]
         L.append("  ! W at the fit bound: the lag is not resolved (anchoring too strong for this d) "
-                 "or the twist is lost (too weak). Treat W as a limit only.")
+                 "or the twist is lost (too weak). Treat W as a limit only"
+                 + (f": W > {lo2:.3g} J/m² (2σ, profile)." if np.isfinite(lo2) else "."))
     elif rel > 0.7:
         L.append("  ! W poorly determined (> factor 2). Use a thinner cell or larger θ.")
     if pairs:
         L.append("")
         L.append("=== Analytic ±θ cross-check (from the free fits) ===")
+        L.append(f"σ_Δ = ½ √(σ_Φ+² + σ_Φ−² + 2σ_θ²), σ_θ = {s.theta_err:.2f}°; "
+                 "resolved if Δ ≥ 2σ_Δ; W_max = largest W resolvable (Δ = 2σ_Δ)")
         for p in pairs:
-            L.append(f"θ = ±{p['theta']:.1f}°: Δ = {p['lag']:.2f} ± {p['lag_err']:.2f}°, "
-                     f"δ = {p['delta']:+.2f}°, W = {p['W']:.3g} J/m²")
+            head = (f"{p['group']}: " if multi else "") + f"θ = ±{p['theta']:.1f}°: "
+            if p["resolved"]:
+                wtxt = f"W = {p['W']:.3g} J/m²"
+            else:
+                wtxt = f"not resolved, W > {p['W_lo2']:.3g} J/m² (2σ)"
+            L.append(head + f"Δ = {p['lag']:+.2f} ± {p['lag_err']:.2f}°, δ = {p['delta']:+.2f}°, "
+                     f"{wtxt}; W_max ≈ {p['W_max']:.2g} J/m² at d = {p['d']:.2f} µm")
+            if p["lag"] < -2 * p["lag_err"]:
+                L.append("    ! |Φ| > |θ| beyond 2σ: over-twist (pattern magnitude or fit systematic).")
     if systematics:
         L.append("")
         L.append("=== Δn(λ) dataset spread (refit) ===")
@@ -904,20 +1156,49 @@ def format_report(region_fits, jf: JointFit, pairs, s: FitSettings,
     return "\n".join(L)
 
 
+def results_dict(region_fits, jf, pairs, s: FitSettings):
+    """Numbers of a fit as plain JSON-able dicts (for the saved results)."""
+    def clean(x):
+        if isinstance(x, dict):
+            return {str(k): clean(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [clean(v) for v in x]
+        if isinstance(x, (np.floating, float)):
+            return float(x) if np.isfinite(x) else None
+        if isinstance(x, (np.integer,)):
+            return int(x)
+        if isinstance(x, np.bool_):
+            return bool(x)
+        return x
+    from dataclasses import asdict
+    out = dict(region_fits=[asdict(f) for f in region_fits], pairs=pairs)
+    if jf is not None:
+        out["joint"] = asdict(jf)
+    return clean(out)
+
+
 def run_all(spectra, s: FitSettings, extra_dn=None, progress=None):
     """Free region fits, joint fit, ±θ check, optional Δn systematics.
 
-    Returns (pp, region_fits, joint_fit, pairs, systematics). For a uniform
-    cell (s.cell == "uniform") joint_fit is None and pairs holds the
-    symmetric two-plate estimates (see symmetric_estimate).
+    Regions are (folder, θ); s.exclude lists regions to leave out. Returns
+    (pp, region_fits, joint_fit, pairs, systematics). For a uniform cell
+    (s.cell == "uniform") joint_fit is None and pairs holds the symmetric
+    two-plate estimates (see symmetric_estimate).
     """
     pp = prepare(spectra, s)
-    thetas = sorted({sp.theta for sp in pp.spectra})
-    rfs = []
-    for t in thetas:
-        if progress: progress(f"Scanning region θ = {t:+.0f}° …")
-        idx = [i for i, sp in enumerate(pp.spectra) if sp.theta == t]
-        rfs.append(fit_region(pp, idx, t, s))
+    keys = region_keys(pp.spectra)
+    multi = len({k[0] for k in keys}) > 1
+
+    def region_fits(pp_, s_):
+        out = []
+        for key in keys:
+            if progress and s_ is s:
+                progress(f"Scanning region {region_name(key, multi)} …")
+            idx = [i for i, sp in enumerate(pp_.spectra) if (sp.group, sp.theta) == key]
+            out.append(fit_region(pp_, idx, key[1], s_, group=key[0]))
+        return out
+
+    rfs = region_fits(pp, s)
     if s.cell == "uniform":
         sym = [symmetric_estimate(f, s.K22, s.assembly_err) for f in rfs]
         syst = []
@@ -926,21 +1207,19 @@ def run_all(spectra, s: FitSettings, extra_dn=None, progress=None):
             s2 = FitSettings(**{**s.__dict__, "dn_func": fn,
                                 "d_range": (0.8 * rfs[0].d, 1.2 * rfs[0].d)})
             pp2 = prepare(spectra, s2)
-            f2 = fit_region(pp2, list(range(len(pp2.spectra))), thetas[0], s2)
+            f2 = region_fits(pp2, s2)[0]
             e2 = symmetric_estimate(f2, s.K22, s.assembly_err)
             syst.append((name, f2.d, e2["W"] if not e2["lower_bound"] else e2["W_lo"]))
         return pp, rfs, None, sym, syst
     if progress: progress("Joint fit …")
     jf = fit_joint(pp, s, rfs)
-    pairs = pair_estimate(rfs, s.K22)
+    pairs = pair_estimate(rfs, s.K22, s.theta_err)
     syst = []
     for name, f in (extra_dn or {}).items():
         if progress: progress(f"Systematics: {name} …")
-        s2 = FitSettings(**{**s.__dict__, "dn_func": f,
+        s2 = FitSettings(**{**s.__dict__, "dn_func": f, "profile": False,
                             "d_range": (0.8 * min(jf.d), 1.2 * max(jf.d))})
         pp2 = prepare(spectra, s2)
-        rf2 = [fit_region(pp2, [i for i, sp in enumerate(pp2.spectra) if sp.theta == t], t, s2)
-               for t in thetas]
-        j2 = fit_joint(pp2, s2, rf2)
+        j2 = fit_joint(pp2, s2, region_fits(pp2, s2))
         syst.append((name, j2.d[0], j2.W))
     return pp, rfs, jf, pairs, syst
